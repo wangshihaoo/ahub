@@ -30,11 +30,11 @@ def _describe_openai_error(exc: Exception) -> tuple[str, int]:
         return ("OpenAI 接口触发限流或余额不足，请稍后重试并检查账户额度。", 429)
     if isinstance(exc, APIConnectionError):
         return ("无法连接 OpenAI 兼容接口，请检查网络和 OPENAI_BASE_URL。", 502)
+    if isinstance(exc, BadRequestError):
+        return (f"OpenAI 请求参数错误：{str(exc)[:600]}", 400)
     if isinstance(exc, APIStatusError):
         detail = getattr(exc, "message", None) or str(exc)
         return (f"OpenAI 接口返回错误（HTTP {exc.status_code}）：{detail[:600]}", 502)
-    if isinstance(exc, BadRequestError):  # pragma: no cover - covered by APIStatusError order
-        return (f"OpenAI 请求参数错误：{str(exc)[:600]}", 400)
     return (f"OpenAI 调用失败：{type(exc).__name__}: {str(exc)[:600]}", 502)
 
 
