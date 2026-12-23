@@ -1,0 +1,39 @@
+# Secrets and local configuration
+.env
+.env.local
+*.pem
+*.key
+
+# Large third-party reverse-engineering reference bundles (kept on disk, not pushed)
+reverse-engineering/
+.stage/
+.tmp*
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Node / frontend artifacts
+node_modules/
+dist/
+
+# Runtime data
+data/
+logs/
+*.log
+*.sqlite3
+*.db
+.celerybeat-schedule
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

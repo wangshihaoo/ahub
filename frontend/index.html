@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>AHub · 本地智能体工作台</title>
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-top">
+          <div class="brand">
+            <div class="brand-logo" aria-hidden="true">
+              <svg viewBox="0 0 64 64" width="34" height="34"><use href="/static/favicon.svg#g"></use></svg>
+              <span>AH</span>
+            </div>
+            <div class="brand-text">
+              <strong>AHub</strong>
+              <span>本地智能体工作台</span>
+            </div>
+            <button class="icon-btn sidebar-close" id="sidebar-close" type="button" aria-label="收起侧边栏">✕</button>
+          </div>
+          <button class="new-chat-btn" id="new-chat-btn" type="button">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <span>新建对话</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="m20 20-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <input id="conversation-search" type="search" placeholder="搜索对话" autocomplete="off" />
+          </div>
+          <div class="project-switcher">
+            <select id="project-select" title="按项目筛选对话；新对话将归入所选项目" aria-label="选择项目">
+              <option value="">全部项目</option>
+            </select>
+            <button class="project-btn" id="project-create-btn" type="button" title="新建项目">＋</button>
+            <button class="project-btn" id="project-delete-btn" type="button" title="删除当前项目" disabled>－</button>
+          </div>
+        </div>
+        <div class="sidebar-label">
+          <span>最近对话</span>
+          <button class="mini-refresh" id="refresh-conversations" type="button" title="刷新对话列表">↻</button>
+        </div>
+        <div class="conversation-list" id="conversation-list" aria-live="polite"></div>
+        <div class="sidebar-bottom">
+          <button class="nav-btn" id="open-kb-btn" type="button">
+            <span class="nav-icon">▤</span>
+            <span>本地知识库</span>
+            <span class="badge" id="kb-sidebar-badge">默认开启</span>
+          </button>
+          <button class="nav-btn" id="open-settings-btn" type="button">
+            <span class="nav-icon">⚙</span>
+            <span>对话设置</span>
+          </button>
+          <div class="health-pill" id="health-pill" title="服务连通状态">
+            <span class="health-dot" id="health-dot"></span>
+            <span id="health-text">检查服务中…</span>
+          </div>
+        </div>
+      </aside>
+
+      <div class="sidebar-overlay" id="sidebar-overlay"></div>
+
+      <main class="main">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-label="打开侧边栏">☰</button>
+            <div class="topbar-title-wrap">
+              <span class="topbar-title" id="chat-title">新对话</span>
+              <span class="model-chip" id="chat-model-chip">未选择模型</span>
+            </div>
+          </div>
+          <div class="topbar-actions">
+            <button class="ghost-btn" id="export-conversation-btn" type="button" title="导出当前对话为 Markdown">
+              <span>导出</span>
+            </button>
+            <button class="ghost-btn" id="chat-settings-btn" type="button" title="系统提示词、温度、项目指令与长期记忆">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M14 4v6M8 14v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <span>对话设置</span>
+            </button>
+            <button class="icon-btn" id="theme-toggle" type="button" title="切换深浅色主题" aria-label="切换主题">☾</button>
+          </div>
+        </header>
+
+        <section class="chat-scroll" id="chat-scroll">
+          <div class="welcome" id="welcome">
+            <div class="welcome-glow"></div>
+            <div class="welcome-logo">
+              <svg viewBox="0 0 64 64" width="60" height="60" aria-hidden="true"><use href="/static/favicon.svg#g"></use></svg>
+              <span>AH</span>
+            </div>
+            <h1>今天想让智能体做什么？</h1>
+            <p class="welcome-sub">流式对话、全部可用模型、深度工具调用、长期记忆、项目空间与默认开启的本地知识库，都在同一个工作台里。</p>
+            <div class="suggestions">
+              <button class="suggestion-card" type="button" data-prompt="帮我总结本地知识库中最近上传的文档的主要内容和关键结论，并标注引用来源。">
+                <span class="suggestion-icon">📚</span>
+                <span><strong>总结本地文档</strong><small>从知识库检索并给出带引用的回答</small></span>
+              </button>
+              <button class="suggestion-card" type="button" data-prompt="写一个 Python 脚本：扫描目录中的 PDF，提取文本并统计高频关键词。给出完整代码和运行说明。">
+                <span class="suggestion-icon">⌘</span>
+                <span><strong>写代码与解释</strong><small>生成可运行代码和步骤说明</small></span>
+              </button>
+              <button class="suggestion-card" type="button" data-prompt="请用工具计算 (1250 * 38.6) / 7 的结果，并告诉我当前上海时间。">
+                <span class="suggestion-icon">✦</span>
+                <span><strong>调用智能体工具</strong><small>计算器、实时时间与网页检索</small></span>
+              </button>
+              <button class="suggestion-card" type="button" data-prompt="你有哪些工具可用？分别适合什么场景？请简要说明。">
+                <span class="suggestion-icon">⚡</span>
+                <span><strong>了解工具能力</strong><small>查看内置的免凭证智能体工具</small></span>
+              </button>
+            </div>
+          </div>
+          <div class="messages" id="messages" aria-live="polite"></div>
+        </section>
+
+        <footer class="composer-wrap">
+          <div class="composer-alert hidden" id="config-warning"></div>
+          <form class="composer" id="composer">
+            <div class="upload-queue" id="upload-queue"></div>
+            <div class="composer-input-row">
+              <textarea id="prompt-input" rows="1" placeholder="给 AHub 发送消息…" autocomplete="off" spellcheck="true"></textarea>
+            </div>
+            <div class="composer-toolbar">
+              <div class="toolbar-left">
+                <button type="button" class="icon-btn composer-icon" id="upload-trigger" title="上传文件到本地知识库">
+                  <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path d="m21 11.5-8.8 8.8a5 5 0 0 1-7.1-7.1l9.2-9.2a3.4 3.4 0 0 1 4.8 4.8l-9.2 9.2a1.8 1.8 0 1 1-2.6-2.6l8.1-8.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <input type="file" id="file-input" hidden multiple accept=".txt,.md,.markdown,.json,.csv,.tsv,.log,.py,.js,.ts,.html,.htm,.xml,.yaml,.yml,.pdf,.docx" />
+                <button type="button" class="toggle-pill active" id="kb-toggle" aria-pressed="true" title="是否使用本地知识库增强回答">
+                  <span class="pill-dot"></span><span>本地知识库</span><em>开</em>
+                </button>
+                <button type="button" class="toggle-pill active" id="tools-toggle" aria-pressed="true" title="是否启用智能体工具调用">
+                  <span class="pill-dot"></span><span>工具</span><em>开</em>
+                </button>
+              </div>
+              <div class="toolbar-right">
+                <div class="model-select-wrap">
+                  <span class="model-label">模型</span>
+                  <select id="model-select" title="选择当前 API Key 可用的模型" aria-label="选择模型">
+                    <option value="">加载模型中…</option>
+                  </select>
+                  <button type="button" class="mini-refresh model-refresh" id="refresh-models" title="重新获取模型列表">↻</button>
+                </div>
+                <button type="submit" class="send-btn" id="send-btn" title="发送消息 (Enter)">
+                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <button type="button" class="stop-btn hidden" id="stop-btn" title="停止生成">
+                  <span></span>
+                </button>
+              </div>
+            </div>
+          </form>
+          <div class="composer-footnote">本地知识库默认开启 · 知识库模型：阿里云百炼 · AHub 可能会出错，请核对重要信息。</div>
+        </footer>
+      </main>
+    </div>
+
+    <!-- Knowledge base drawer -->
+    <div class="drawer hidden" id="kb-drawer" aria-hidden="true">
+      <div class="drawer-backdrop" data-close="kb"></div>
+      <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="kb-drawer-title">
+        <div class="drawer-header">
+          <div>
+            <span class="eyebrow">Local RAG</span>
+            <h2 id="kb-drawer-title">本地知识库</h2>
+          </div>
+          <button class="icon-btn" type="button" data-close="kb" aria-label="关闭知识库面板">✕</button>
+        </div>
+        <div class="drawer-scroll">
+          <div class="kb-service-banner" id="kb-service-banner"></div>
+          <div class="stats-grid" id="kb-stats"></div>
+          <div class="upload-zone" id="upload-zone" tabindex="0" role="button">
+            <div class="upload-zone-icon">⇪</div>
+            <div>
+              <strong>上传原始文档到知识库</strong>
+              <p>拖拽文件到此处，或点击选择文件。支持 TXT / MD / JSON / CSV / HTML / PDF / DOCX。</p>
+            </div>
+          </div>
+          <div class="drawer-section-head">
+            <h3>文档</h3>
+            <button class="ghost-btn small" id="refresh-docs" type="button">↻ 刷新</button>
+          </div>
+          <div id="doc-list" class="doc-list"></div>
+
+          <div class="drawer-section-head">
+            <h3>检索测试</h3>
+            <span class="muted-note">Bailian Embedding + Rerank</span>
+          </div>
+          <form class="kb-query-form" id="kb-query-form">
+            <input id="kb-query-input" type="text" placeholder="输入问题，查看 Milvus 检索与重排结果" />
+            <button class="primary-btn small" type="submit">检索</button>
+          </form>
+          <div id="kb-query-results" class="kb-query-results"></div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Chat settings modal -->
+    <div class="modal hidden" id="settings-modal" aria-hidden="true">
+      <div class="modal-backdrop" data-close="settings"></div>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div class="modal-head">
+          <div>
+            <span class="eyebrow">Conversation</span>
+            <h2 id="settings-title">对话设置</h2>
+          </div>
+          <button class="icon-btn" type="button" data-close="settings" aria-label="关闭设置">✕</button>
+        </div>
+        <form id="settings-form">
+          <label class="field">
+            <span>系统提示词</span>
+            <textarea id="settings-system-prompt" rows="5" placeholder="例如：你是一名严谨的架构师，回答时优先给出步骤和权衡。"></textarea>
+            <small>留空使用内置的通用智能体提示词。</small>
+          </label>
+          <label class="field">
+            <span>温度（Temperature）<output id="temperature-output">0.7</output></span>
+            <input id="settings-temperature" type="range" min="0" max="1.5" step="0.1" value="0.7" />
+            <small>越低越稳定，越高越发散。部分推理模型会忽略或拒绝该参数，后端会自动兼容。</small>
+          </label>
+          <label class="field">
+            <span>全局自定义指令</span>
+            <textarea id="settings-global-instructions" rows="3" placeholder="例如：回答优先使用中文，先给结论，再给关键步骤；代码需可直接运行。"></textarea>
+            <small>保存在本地 PostgreSQL，对所有对话生效。</small>
+          </label>
+          <label class="field">
+            <span>项目指令（<span id="settings-project-label">未选择项目</span>）</span>
+            <textarea id="settings-project-instructions" rows="3" placeholder="先在上方项目下拉框选择或新建项目，再填写该项目的专属背景与要求。"></textarea>
+          </label>
+          <label class="memory-enabled-row">
+            <input id="memory-enabled" type="checkbox" checked />
+            <span>启用长期记忆：把下面的记忆内容注入后续对话上下文</span>
+          </label>
+          <div class="settings-info">
+            <span>模型</span><strong id="settings-model-name">跟随聊天输入框选择</strong>
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="ghost-btn" data-close="settings">取消</button>
+            <button type="submit" class="primary-btn">保存设置</button>
+          </div>
+        </form>
+        <section class="memory-section" aria-labelledby="memory-title">
+          <div class="drawer-section-head">
+            <h3 id="memory-title">长期记忆</h3>
+            <span class="muted-note">PostgreSQL · 跨对话保留</span>
+          </div>
+          <div id="memory-list" class="memory-list"></div>
+          <form id="memory-form" class="kb-query-form memory-form">
+            <input id="memory-input" type="text" maxlength="2000" placeholder="例如：回答代码问题时默认使用 Python 3.10" autocomplete="off" />
+            <button class="primary-btn small" type="submit">添加记忆</button>
+          </form>
+        </section>
+      </div>
+    </div>
+
+    <div class="toast-container" id="toast-container" aria-live="polite"></div>
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>
