@@ -4,12 +4,15 @@ const $ = (id) => document.getElementById(id);
 const KB_ID = "default";
 const STORAGE_MODEL = "ahub.model";
 const STORAGE_THEME = "ahub.theme";
+const STORAGE_SIDEBAR = "ahub.sidebar";
+const STORAGE_PROJECT = "ahub.project";
 
 const state = {
   config: null,
   health: null,
   models: [],
   conversations: [],
+  archived: [],
   activeId: null,
   activeConversation: null,
   messages: [],
@@ -19,7 +22,7 @@ const state = {
   streaming: false,
   abortController: null,
   projects: [],
-  projectId: "",
+  projectId: localStorage.getItem(STORAGE_PROJECT) || "",
   preferences: null,
   memories: [],
   documents: [],
@@ -27,13 +30,21 @@ const state = {
   docPollTimer: null,
   healthTimer: null,
   renderFrames: new Map(),
+  draftSystemPrompt: null,
+  draftTemperature: null,
+  pendingImages: [],
+  folderBrowser: { path: "", parent: null, roots: [] },
+  settingsPane: "conversation",
+  streamStartedAt: null,
 };
 
 const els = {
+  app: $("app"),
   sidebar: $("sidebar"),
   sidebarOverlay: $("sidebar-overlay"),
   conversationSearch: $("conversation-search"),
   conversationList: $("conversation-list"),
+  projectList: $("project-list"),
   healthPill: $("health-pill"),
   healthDot: $("health-dot"),
   healthText: $("health-text"),
@@ -41,12 +52,18 @@ const els = {
   chatModelChip: $("chat-model-chip"),
   chatScroll: $("chat-scroll"),
   welcome: $("welcome"),
+  welcomeTitle: $("welcome-title"),
+  welcomeSub: $("welcome-sub"),
+  welcomePick: $("welcome-pick-folder"),
+  welcomeSuggestions: $("welcome-suggestions"),
   messages: $("messages"),
   configWarning: $("config-warning"),
   composer: $("composer"),
   promptInput: $("prompt-input"),
   uploadQueue: $("upload-queue"),
+  imagePreviewRow: $("image-preview-row"),
   fileInput: $("file-input"),
+  kbFileInput: $("kb-file-input"),
   kbToggle: $("kb-toggle"),
   toolsToggle: $("tools-toggle"),
   modelSelect: $("model-select"),
@@ -62,9 +79,6 @@ const els = {
   kbQueryResults: $("kb-query-results"),
   settingsModal: $("settings-modal"),
   settingsForm: $("settings-form"),
-  systemPrompt: $("settings-system-prompt"),
-  temperature: $("settings-temperature"),
-  temperatureOutput: $("temperature-output"),
   settingsModelName: $("settings-model-name"),
   globalInstructions: $("settings-global-instructions"),
   projectInstructions: $("settings-project-instructions"),
@@ -73,12 +87,22 @@ const els = {
   memoryList: $("memory-list"),
   memoryForm: $("memory-form"),
   memoryInput: $("memory-input"),
+  archivedList: $("archived-list"),
   toastContainer: $("toast-container"),
-  projectSelect: $("project-select"),
-  projectCreateBtn: $("project-create-btn"),
-  projectDeleteBtn: $("project-delete-btn"),
   exportBtn: $("export-conversation-btn"),
   kbSidebarBadge: $("kb-sidebar-badge"),
+  promptPopover: $("prompt-popover"),
+  temperaturePopover: $("temperature-popover"),
+  sessionPrompt: $("session-system-prompt"),
+  sessionTemperature: $("session-temperature"),
+  temperatureOutput: $("temperature-output"),
+  temperatureChip: $("temperature-chip"),
+  promptButton: $("prompt-settings-btn"),
+  folderModal: $("folder-modal"),
+  folderRoots: $("folder-roots"),
+  folderPath: $("folder-path"),
+  folderList: $("folder-list"),
+  folderConfirm: $("folder-confirm-btn"),
 };
 
 function toast(message, type = "") {
@@ -148,13 +172,45 @@ function formatTime(value) {
   return date.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
 }
 
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const seconds = Math.max(1, Math.round(ms / 1000));
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest ? `${minutes} 分 ${rest} 秒` : `${minutes} 分钟`;
+}
+
 function makeTitle(text) {
   const compact = String(text || "").trim().replace(/\s+/g, " ").replace(/^[#>*\-\s]+/, "");
-  if (!compact) return "新对话";
+  if (!compact) return "新聊天";
   return compact.length > 48 ? `${compact.slice(0, 48).trim()}…` : compact;
 }
 
-/* ----------------------------- Theme / layout ----------------------------- */
+function isMobileLayout() {
+  return window.matchMedia("(max-width: 900px)").matches;
+}
+
+function currentProject() {
+  return state.projects.find((item) => item.id === state.projectId) || null;
+}
+
+function currentPrompt() {
+  if (state.activeConversation) return state.activeConversation.system_prompt || "";
+  return state.draftSystemPrompt || "";
+}
+
+function currentTemperature() {
+  const value = state.activeConversation?.temperature ?? state.draftTemperature ?? 0.7;
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.max(0, Math.min(1.5, number)) : 0.7;
+}
+
+function shortPath(path) {
+  if (!path) return "未绑定文件夹";
+  const parts = String(path).split(/[/\\]/).filter(Boolean);
+  return parts.slice(-2).join("/") || path;
+}
 
 function initTheme() {
   const stored = localStorage.getItem(STORAGE_THEME);
@@ -171,14 +227,44 @@ function toggleTheme() {
   $("theme-toggle").textContent = next === "dark" ? "☀" : "☾";
 }
 
+function applySidebarState() {
+  if (isMobileLayout()) {
+    els.app.classList.remove("sidebar-collapsed");
+    return;
+  }
+  els.sidebar.classList.remove("open");
+  els.sidebarOverlay.classList.remove("show");
+  els.app.classList.toggle("sidebar-collapsed", localStorage.getItem(STORAGE_SIDEBAR) === "collapsed");
+}
+
 function openSidebar() {
-  els.sidebar.classList.add("open");
-  els.sidebarOverlay.classList.add("show");
+  if (isMobileLayout()) {
+    els.sidebar.classList.add("open");
+    els.sidebarOverlay.classList.add("show");
+    return;
+  }
+  els.app.classList.remove("sidebar-collapsed");
+  localStorage.setItem(STORAGE_SIDEBAR, "open");
 }
 
 function closeSidebar() {
-  els.sidebar.classList.remove("open");
-  els.sidebarOverlay.classList.remove("show");
+  if (isMobileLayout()) {
+    els.sidebar.classList.remove("open");
+    els.sidebarOverlay.classList.remove("show");
+    return;
+  }
+  els.app.classList.add("sidebar-collapsed");
+  localStorage.setItem(STORAGE_SIDEBAR, "collapsed");
+}
+
+function toggleSidebar() {
+  if (isMobileLayout()) {
+    if (els.sidebar.classList.contains("open")) closeSidebar();
+    else openSidebar();
+    return;
+  }
+  if (els.app.classList.contains("sidebar-collapsed")) openSidebar();
+  else closeSidebar();
 }
 
 function autoResizeInput() {
@@ -207,7 +293,22 @@ function showConfigWarning() {
   els.configWarning.textContent = `待配置：${missing.join("、")}。请填写项目根目录 .env 后重启后端；密钥只从环境变量读取。`;
 }
 
-/* --------------------------------- Models -------------------------------- */
+function updateWelcome() {
+  const project = currentProject();
+  const hasProject = Boolean(project);
+  els.welcomeTitle.textContent = hasProject ? "今天想聊点什么？" : "先选择一个项目";
+  els.welcomeSub.textContent = hasProject
+    ? `当前工作空间：${project.folder_path || project.name}`
+    : "项目就是你电脑上的一个文件夹。选择文件夹后，才能在这个工作空间里开始对话。";
+  els.welcomePick.classList.toggle("hidden", hasProject);
+  els.welcomeSuggestions.classList.toggle("hidden", !hasProject);
+}
+
+function updateSessionChips() {
+  const temperature = currentTemperature();
+  els.temperatureChip.textContent = temperature.toFixed(1);
+  els.promptButton.classList.toggle("active", Boolean(currentPrompt().trim()));
+}
 
 function updateModelUi() {
   const model = state.selectedModel || state.activeConversation?.model || "";
@@ -218,25 +319,18 @@ function updateModelUi() {
 
 function populateModelSelect() {
   if (!state.models.length) {
-    els.modelSelect.innerHTML = `<option value="">${state.config?.openai_configured ? "暂无可用模型" : "配置 OPENAI_API_KEY 并重启后加载"}</option>`;
+    els.modelSelect.innerHTML = `<option value="">${state.config?.openai_configured ? "暂无可用模型" : "配置 OPENAI_API_KEY 后加载"}</option>`;
     els.modelSelect.disabled = true;
     updateModelUi();
     return;
   }
   els.modelSelect.disabled = false;
-  const preferred = [
-    state.selectedModel,
-    state.activeConversation?.model,
-    state.config?.default_model,
-  ].filter(Boolean);
+  const preferred = [state.selectedModel, state.activeConversation?.model, state.config?.default_model].filter(Boolean);
   const ids = state.models.map((model) => model.id);
   state.selectedModel = preferred.find((id) => ids.includes(id)) || state.selectedModel || ids[0] || "";
   if (!ids.includes(state.selectedModel)) state.selectedModel = ids[0] || "";
   els.modelSelect.innerHTML = state.models
-    .map((model) => {
-      const owner = model.owned_by ? ` · ${model.owned_by}` : "";
-      return `<option value="${escapeHtml(model.id)}">${escapeHtml(model.id + owner)}</option>`;
-    })
+    .map((model) => `<option value="${escapeHtml(model.id)}">${escapeHtml(model.id)}</option>`)
     .join("");
   if (state.selectedModel) els.modelSelect.value = state.selectedModel;
   updateModelUi();
@@ -278,11 +372,34 @@ function handleModelChange() {
   }
 }
 
-/* ------------------------------- Conversations --------------------------- */
+function renderProjects() {
+  if (!state.projects.length) {
+    els.projectList.innerHTML = `<div class="conv-empty">还没有项目。<br />点击 ＋ 选择本地文件夹。</div>`;
+    return;
+  }
+  els.projectList.innerHTML = state.projects
+    .map(
+      (project) => `
+      <div class="project-item ${project.id === state.projectId ? "active" : ""}" data-id="${escapeHtml(project.id)}" role="button" tabindex="0">
+        <div class="project-meta">
+          <span class="project-name">${escapeHtml(project.name)}</span>
+          <span class="project-path">${escapeHtml(shortPath(project.folder_path))}</span>
+        </div>
+        <div class="project-actions">
+          <button class="project-action" type="button" data-action="delete" title="删除项目">✕</button>
+        </div>
+      </div>`,
+    )
+    .join("");
+}
 
 function renderConversations() {
+  if (!state.projectId) {
+    els.conversationList.innerHTML = `<div class="conv-empty">选择项目后，这里会显示该工作空间中的聊天。</div>`;
+    return;
+  }
   if (!state.conversations.length) {
-    els.conversationList.innerHTML = `<div class="conv-empty">${els.conversationSearch.value.trim() ? "没有匹配的对话" : "还没有对话，开始第一次提问吧。"}</div>`;
+    els.conversationList.innerHTML = `<div class="conv-empty">${els.conversationSearch.value.trim() ? "没有匹配的对话" : "这个项目还没有对话。"}</div>`;
     return;
   }
   els.conversationList.innerHTML = state.conversations
@@ -290,8 +407,8 @@ function renderConversations() {
       (conversation) => `
       <div class="conversation-item ${conversation.id === state.activeId ? "active" : ""}" data-id="${escapeHtml(conversation.id)}" tabindex="0" role="button">
         <div class="conv-main">
-          <span class="conv-title">${escapeHtml(conversation.title || "新对话")}</span>
-          <span class="conv-time">${escapeHtml(formatTime(conversation.updated_at))}${conversation.project_id ? " · 项目" : ""}</span>
+          <span class="conv-title">${escapeHtml(conversation.title || "新聊天")}</span>
+          <span class="conv-time">${escapeHtml(formatTime(conversation.updated_at))}</span>
         </div>
         <div class="conv-actions">
           <button class="conv-action" type="button" data-action="rename" title="重命名">✎</button>
@@ -304,10 +421,14 @@ function renderConversations() {
 }
 
 async function loadConversations() {
-  const params = new URLSearchParams({ limit: "200" });
+  if (!state.projectId) {
+    state.conversations = [];
+    renderConversations();
+    return;
+  }
+  const params = new URLSearchParams({ limit: "200", project_id: state.projectId, archived: "false" });
   const query = els.conversationSearch.value.trim();
   if (query) params.set("q", query);
-  if (state.projectId) params.set("project_id", state.projectId);
   try {
     state.conversations = await requestJson(`/api/conversations?${params.toString()}`);
     renderConversations();
@@ -331,6 +452,7 @@ function normaliseMessage(message) {
     tool_runs: message.tool_runs || [],
     citations: message.citations || [],
     tool_calls: message.tool_calls || [],
+    attachments: message.attachments || [],
   };
 }
 
@@ -342,9 +464,17 @@ function applyConversation(detail) {
   if (detail.model) localStorage.setItem(STORAGE_MODEL, detail.model);
   state.kbEnabled = Boolean(detail.use_knowledge_base);
   state.toolsEnabled = Boolean(detail.enable_tools);
-  els.chatTitle.textContent = detail.title || "新对话";
+  state.draftSystemPrompt = null;
+  state.draftTemperature = null;
+  if (detail.project_id) {
+    state.projectId = detail.project_id;
+    localStorage.setItem(STORAGE_PROJECT, detail.project_id);
+  }
+  els.chatTitle.textContent = detail.title || "新聊天";
   updateToggles();
   updateModelUi();
+  updateWelcome();
+  renderProjects();
   renderMessages();
   renderConversations();
   scrollToBottom(true);
@@ -355,7 +485,7 @@ async function openConversation(conversationId) {
   try {
     const detail = await requestJson(`/api/conversations/${conversationId}`);
     applyConversation(detail);
-    closeSidebar();
+    if (isMobileLayout()) closeSidebar();
   } catch (error) {
     toast(`打开对话失败：${getErrorMessage(error)}`, "error");
   }
@@ -364,8 +494,7 @@ async function openConversation(conversationId) {
 async function syncActiveConversation() {
   if (!state.activeId || state.streaming) return;
   try {
-    const detail = await requestJson(`/api/conversations/${state.activeId}`);
-    applyConversation(detail);
+    applyConversation(await requestJson(`/api/conversations/${state.activeId}`));
   } catch {
     /* the conversation may have been deleted elsewhere */
   }
@@ -380,27 +509,33 @@ function newChat() {
   state.toolsEnabled = true;
   state.draftSystemPrompt = null;
   state.draftTemperature = null;
-  els.chatTitle.textContent = "新对话";
+  state.pendingImages = [];
+  els.chatTitle.textContent = "新聊天";
+  renderImagePreviews();
   renderMessages();
   renderConversations();
   updateToggles();
   updateModelUi();
-  closeSidebar();
+  updateWelcome();
+  if (isMobileLayout()) closeSidebar();
   els.promptInput.focus();
 }
 
 async function ensureConversation() {
+  if (!state.projectId) throw new Error("请先选择一个本地文件夹作为项目");
   if (state.activeId) return state.activeConversation;
-  const payload = {
-    model: state.selectedModel || null,
-    system_prompt: state.draftSystemPrompt ?? null,
-    temperature: state.draftTemperature ?? null,
-    use_knowledge_base: state.kbEnabled,
-    enable_tools: state.toolsEnabled,
-    knowledge_base_id: KB_ID,
-    project_id: state.projectId || null,
-  };
-  const detail = await requestJson("/api/conversations", { method: "POST", body: payload });
+  const detail = await requestJson("/api/conversations", {
+    method: "POST",
+    body: {
+      model: state.selectedModel || null,
+      system_prompt: state.draftSystemPrompt ?? null,
+      temperature: state.draftTemperature ?? null,
+      use_knowledge_base: state.kbEnabled,
+      enable_tools: state.toolsEnabled,
+      knowledge_base_id: KB_ID,
+      project_id: state.projectId,
+    },
+  });
   state.activeConversation = detail;
   state.activeId = detail.id;
   return detail;
@@ -429,25 +564,37 @@ async function archiveConversation(conversationId) {
     });
     if (conversationId === state.activeId) newChat();
     await loadConversations();
-    toast("对话已归档（数据仍保留在 PostgreSQL）", "success");
+    toast("对话已归档，可在设置里的已归档会话中恢复", "success");
   } catch (error) {
     toast(`归档失败：${getErrorMessage(error)}`, "error");
   }
 }
 
-async function deleteConversation(conversationId) {
-  const row = state.conversations.find((item) => item.id === conversationId);
-  if (!window.confirm(`删除对话「${row?.title || "新对话"}」？此操作不可撤销。`)) return;
+async function deleteConversation(conversationId, title) {
+  if (!window.confirm(`删除对话「${title || "新聊天"}」？此操作不可撤销。`)) return;
   try {
     await requestJson(`/api/conversations/${conversationId}`, { method: "DELETE" });
     if (conversationId === state.activeId) {
       if (state.streaming) stopStreaming();
       newChat();
     }
-    await loadConversations();
+    await Promise.all([loadConversations(), loadArchived()]);
     toast("对话已删除", "success");
   } catch (error) {
     toast(`删除失败：${getErrorMessage(error)}`, "error");
+  }
+}
+
+async function restoreConversation(conversationId) {
+  try {
+    await requestJson(`/api/conversations/${conversationId}`, {
+      method: "PATCH",
+      body: { archived: false },
+    });
+    await Promise.all([loadArchived(), loadConversations(), loadProjects()]);
+    toast("会话已恢复到最近列表", "success");
+  } catch (error) {
+    toast(`恢复失败：${getErrorMessage(error)}`, "error");
   }
 }
 
@@ -463,8 +610,6 @@ function exportActiveConversation() {
   anchor.click();
   anchor.remove();
 }
-
-/* ------------------------------ Message rendering ------------------------- */
 
 function isLastAssistant(index) {
   if (state.messages[index]?.role !== "assistant") return false;
@@ -491,15 +636,38 @@ function renderToolTraces(message) {
     fetch_url: "读取网页",
     search_local_knowledge: "本地知识库",
     save_memory: "长期记忆",
+    list_workspace_files: "项目文件",
+    read_workspace_file: "读取文件",
+    search_workspace_files: "搜索文件",
     tools: "工具调用",
   };
   return `<div class="tool-traces">${traces
     .map((tool) => {
-      const status = tool.status === "running" ? "running" : "done";
       const label = labels[tool.name] || tool.name || "工具";
-      return `<span class="tool-chip ${status}" title="${escapeHtml(tool.arguments || tool.preview || label)}">${escapeHtml(label)}${status === "running" ? " · 运行中" : " · 已完成"}</span>`;
+      return `<span class="tool-chip">${escapeHtml(label)}${tool.status === "running" ? " · 运行中" : ""}</span>`;
     })
     .join("")}</div>`;
+}
+
+function attachmentsHtml(message) {
+  const images = (message.attachments || []).filter((item) => item?.url);
+  if (!images.length) return "";
+  return `<div class="message-images">${images
+    .map((item) => `<img src="${escapeHtml(item.url)}" alt="${escapeHtml(item.filename || "图片")}" />`)
+    .join("")}</div>`;
+}
+
+function messageDuration(message, index) {
+  if (message.role !== "assistant") return "";
+  if (message.status === "streaming" && state.streamStartedAt) {
+    return `用时 ${formatDuration(Date.now() - state.streamStartedAt)}`;
+  }
+  const previous = [...state.messages.slice(0, index)].reverse().find((item) => item.role === "user");
+  if (!previous?.created_at || !message.created_at) return "";
+  const start = new Date(previous.created_at).getTime();
+  const end = new Date(message.updated_at || message.created_at).getTime();
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return "";
+  return `用时 ${formatDuration(end - start)}`;
 }
 
 function messageBodyHtml(message, index) {
@@ -513,91 +681,66 @@ function messageBodyHtml(message, index) {
   } else {
     contentHtml = escapeHtml(raw);
   }
-  if (message.status === "streaming" && raw) {
-    contentHtml = `<div class="streaming-caret">${contentHtml}</div>`;
-  }
   const reasoning = message.reasoning
     ? `<details class="reasoning-box" ${message.status === "streaming" ? "open" : ""}><summary>思考过程</summary><div class="reasoning-content">${escapeHtml(message.reasoning).replace(/\n/g, "<br />")}</div></details>`
-    : `<details class="reasoning-box hidden"><summary>思考过程</summary><div class="reasoning-content"></div></details>`;
+    : "";
   const notices = (message.notices || []).length
     ? `<div class="notice-list">${message.notices
         .map((notice) => `<div class="notice ${notice.level === "error" ? "error" : ""}">${escapeHtml(notice.text || notice.message || "")}</div>`)
         .join("")}</div>`
-    : `<div class="notice-list"></div>`;
+    : "";
   const citations = (message.citations || []).length
     ? `<div class="citations">${message.citations
-        .map((citation) => {
-          const pages = citation.page_start
-            ? ` · 第 ${citation.page_start}${citation.page_end && citation.page_end !== citation.page_start ? `-${citation.page_end}` : ""} 页`
-            : "";
-          const score = Number(citation.score || 0).toFixed(3);
-          return `<span class="citation-chip" title="${escapeHtml(citation.snippet || "")}"><span class="citation-index">[${escapeHtml(citation.index ?? "?")}]</span>${escapeHtml(citation.filename || "文档")}${escapeHtml(pages)} · ${score}</span>`;
-        })
+        .map((citation) => `<span class="citation-chip" title="${escapeHtml(citation.snippet || "")}">[${escapeHtml(citation.index ?? "?")}] ${escapeHtml(citation.filename || "文档")}</span>`)
         .join("")}</div>`
-    : `<div class="citations"></div>`;
+    : "";
   const canRegenerate = assistant && isLastAssistant(index) && !state.streaming && raw.trim();
   const actions = [
-    raw.trim()
-      ? `<button class="msg-action" type="button" data-action="copy">复制</button>`
-      : "",
-    assistant && canRegenerate
-      ? `<button class="msg-action" type="button" data-action="regenerate">重新生成</button>`
-      : "",
-    !assistant && !state.streaming
-      ? `<button class="msg-action" type="button" data-action="edit">编辑并重发</button>`
-      : "",
-  ]
-    .filter(Boolean)
-    .join("");
-  const author = assistant ? "AHub" : "你";
-  const avatar = assistant ? "AH" : "你";
-  const modelLabel = assistant && message.model ? `<span class="message-model">${escapeHtml(message.model)}</span>` : "";
-  const statusLabel = message.status === "stopped" ? `<span class="message-model">已停止</span>` : "";
-  const meta = `<div class="message-meta"><span class="message-author">${author}</span>${modelLabel}${statusLabel}</div>`;
+    raw.trim() ? `<button class="msg-action" type="button" data-action="copy" title="复制">⧉</button>` : "",
+    assistant && canRegenerate ? `<button class="msg-action" type="button" data-action="regenerate" title="重新生成">↻</button>` : "",
+    !assistant && !state.streaming && raw.trim() ? `<button class="msg-action" type="button" data-action="edit" title="编辑并重发">✎</button>` : "",
+  ].join("");
+  const duration = messageDuration(message, index);
+  const statusLabel = message.status === "stopped" ? "已停止" : message.status === "error" ? "生成失败" : "";
+  const meta = assistant && (duration || statusLabel)
+    ? `<div class="message-meta">${escapeHtml([duration, statusLabel].filter(Boolean).join(" · "))}</div>`
+    : "";
+  const bubble = raw || message.status === "streaming"
+    ? `<div class="message-bubble message-content">${contentHtml}</div>`
+    : "";
   return `
-    <div class="avatar">${avatar}</div>
-    <div class="message-body">
-      ${meta}
-      ${assistant ? renderToolTraces(message) : ""}
-      ${assistant ? reasoning : ""}
-      <div class="message-content">${contentHtml}</div>
-      ${notices}
-      ${citations}
-      <div class="message-actions">${actions}</div>
-    </div>`;
-}
-
-function renderMessageElement(message, index) {
-  const article = document.createElement("article");
-  article.className = `message ${message.role}`;
-  article.dataset.id = message.id;
-  article.innerHTML = messageBodyHtml(message, index);
-  return article;
+    ${attachmentsHtml(message)}
+    ${assistant ? renderToolTraces(message) : ""}
+    ${assistant ? reasoning : ""}
+    ${bubble}
+    ${notices}
+    ${citations}
+    ${meta}
+    <div class="message-actions">${actions}</div>`;
 }
 
 function renderMessages() {
   els.welcome.classList.toggle("hidden", state.messages.length > 0);
   els.messages.innerHTML = "";
   state.messages.forEach((message, index) => {
-    els.messages.appendChild(renderMessageElement(message, index));
+    const article = document.createElement("article");
+    article.className = `message ${message.role}`;
+    article.dataset.id = message.id;
+    article.innerHTML = messageBodyHtml(message, index);
+    els.messages.appendChild(article);
   });
 }
 
 function updateMessageDom(message) {
   const index = state.messages.findIndex((item) => item.id === message.id);
   if (index < 0) return;
-  let element = els.messages.querySelector(`[data-id="${CSS.escape(message.id)}"]`);
+  const element = els.messages.querySelector(`[data-id="${CSS.escape(message.id)}"]`);
   if (!element) {
     renderMessages();
     return;
   }
-  const wasEditing = element.querySelector(".reasoning-box[open]");
   element.className = `message ${message.role}`;
   element.innerHTML = messageBodyHtml(message, index);
-  if (wasEditing && message.reasoning) {
-    const details = element.querySelector(".reasoning-box");
-    if (details) details.open = true;
-  }
   scrollToBottom();
 }
 
@@ -609,8 +752,6 @@ function scheduleMessageUpdate(message) {
   });
   state.renderFrames.set(message.id, frame);
 }
-
-/* ------------------------------- SSE client ------------------------------ */
 
 function makeAssistantPlaceholder() {
   return {
@@ -624,7 +765,9 @@ function makeAssistantPlaceholder() {
     tool_runs: [],
     citations: [],
     tool_calls: [],
+    attachments: [],
     usage: {},
+    created_at: new Date().toISOString(),
   };
 }
 
@@ -678,6 +821,7 @@ function addNotice(assistant, text, level = "") {
 
 async function runAgentStream(url, payload, userMessage, assistant) {
   state.streaming = true;
+  state.streamStartedAt = Date.now();
   state.abortController = new AbortController();
   updateComposerState();
   let terminal = false;
@@ -705,8 +849,8 @@ async function runAgentStream(url, payload, userMessage, assistant) {
           if (userMessage && event.user_message_id) userMessage.id = event.user_message_id;
           if (event.assistant_message_id) assistant.id = event.assistant_message_id;
           if (event.model) assistant.model = event.model;
-          if (userMessage && els.chatTitle.textContent === "新对话") {
-            els.chatTitle.textContent = makeTitle(userMessage.content);
+          if (userMessage && els.chatTitle.textContent === "新聊天") {
+            els.chatTitle.textContent = makeTitle(userMessage.content || userMessage.attachments?.[0]?.filename || "图片对话");
           }
           renderMessages();
           break;
@@ -743,8 +887,8 @@ async function runAgentStream(url, payload, userMessage, assistant) {
           const callId = event.call_id || event.name || `call-${Date.now()}`;
           const existing = assistant.tool_runs.find((tool) => tool.call_id === callId);
           if (event.status === "running") {
-            if (existing) Object.assign(existing, { status: "running", name: event.name, arguments: event.arguments || "" });
-            else assistant.tool_runs.push({ call_id: callId, name: event.name, status: "running", arguments: event.arguments || "" });
+            if (existing) Object.assign(existing, { status: "running", name: event.name });
+            else assistant.tool_runs.push({ call_id: callId, name: event.name, status: "running" });
           } else if (event.status === "fallback") {
             addNotice(assistant, event.message || "当前模型不支持工具调用，已降级为普通对话。");
           }
@@ -754,12 +898,8 @@ async function runAgentStream(url, payload, userMessage, assistant) {
         case "tool_result": {
           const callId = event.call_id || event.name || "";
           const existing = assistant.tool_runs.find((tool) => tool.call_id === callId);
-          if (existing) {
-            existing.status = "done";
-            existing.preview = event.preview || existing.preview || "";
-          } else if (event.name) {
-            assistant.tool_runs.push({ call_id: callId, name: event.name, status: "done", preview: event.preview || "" });
-          }
+          if (existing) existing.status = "done";
+          else if (event.name) assistant.tool_runs.push({ call_id: callId, name: event.name, status: "done" });
           scheduleMessageUpdate(assistant);
           break;
         }
@@ -790,7 +930,6 @@ async function runAgentStream(url, payload, userMessage, assistant) {
               call_id: call.id,
               name: call.name,
               status: "done",
-              preview: call.result,
             }));
           }
           assistant.status = assistant.status === "error" ? "error" : "completed";
@@ -809,7 +948,6 @@ async function runAgentStream(url, payload, userMessage, assistant) {
   } catch (error) {
     if (error?.name === "AbortError") {
       assistant.status = "stopped";
-      assistant.finish_reason = "cancelled";
       updateMessageDom(assistant);
       toast("已停止生成");
       window.setTimeout(syncActiveConversation, 500);
@@ -822,6 +960,7 @@ async function runAgentStream(url, payload, userMessage, assistant) {
     }
   } finally {
     state.streaming = false;
+    state.streamStartedAt = null;
     state.abortController = null;
     updateComposerState();
     await loadConversations();
@@ -832,7 +971,13 @@ async function runAgentStream(url, payload, userMessage, assistant) {
 async function sendMessage(forcedText) {
   if (state.streaming) return;
   const text = String(forcedText ?? els.promptInput.value).trim();
-  if (!text) return;
+  const images = forcedText ? [] : [...state.pendingImages];
+  if (!text && !images.length) return;
+  if (!state.projectId) {
+    toast("请先选择一个本地文件夹作为项目", "error");
+    openFolderPicker();
+    return;
+  }
   if (!state.models.length) {
     showConfigWarning();
     toast("请先在 .env 中配置可用的 OPENAI_API_KEY，并重启后端", "error");
@@ -847,15 +992,17 @@ async function sendMessage(forcedText) {
   }
   if (!forcedText) {
     els.promptInput.value = "";
+    state.pendingImages = [];
+    renderImagePreviews();
     autoResizeInput();
   }
-  const now = new Date().toISOString();
   const userMessage = {
     id: `pending-user-${Date.now()}`,
     role: "user",
     content: text,
     status: "completed",
-    created_at: now,
+    attachments: images,
+    created_at: new Date().toISOString(),
   };
   const assistant = makeAssistantPlaceholder();
   state.messages.push(userMessage, assistant);
@@ -868,18 +1015,15 @@ async function sendMessage(forcedText) {
     use_knowledge_base: state.kbEnabled,
     enable_tools: state.toolsEnabled,
     knowledge_base_id: KB_ID,
+    attachment_ids: images.map((item) => item.id),
   };
-  if (conversation.temperature !== null && conversation.temperature !== undefined) {
-    payload.temperature = conversation.temperature;
-  }
+  if (conversation.temperature !== null && conversation.temperature !== undefined) payload.temperature = conversation.temperature;
   await runAgentStream("/api/chat", payload, userMessage, assistant);
 }
 
 async function regenerateLast() {
   if (state.streaming || !state.activeId) return;
-  if (state.messages.length && state.messages[state.messages.length - 1].role === "assistant") {
-    state.messages.pop();
-  }
+  if (state.messages.length && state.messages[state.messages.length - 1].role === "assistant") state.messages.pop();
   const assistant = makeAssistantPlaceholder();
   state.messages.push(assistant);
   renderMessages();
@@ -892,12 +1036,7 @@ async function regenerateLast() {
   if (state.activeConversation?.temperature !== null && state.activeConversation?.temperature !== undefined) {
     payload.temperature = state.activeConversation.temperature;
   }
-  await runAgentStream(
-    `/api/conversations/${encodeURIComponent(state.activeId)}/regenerate`,
-    payload,
-    null,
-    assistant,
-  );
+  await runAgentStream(`/api/conversations/${encodeURIComponent(state.activeId)}/regenerate`, payload, null, assistant);
 }
 
 async function editAndResend(messageId, content) {
@@ -906,7 +1045,6 @@ async function editAndResend(messageId, content) {
   if (index < 0) return;
   state.messages = state.messages.slice(0, index + 1);
   state.messages[index].content = content;
-  state.messages[index].status = "completed";
   const assistant = makeAssistantPlaceholder();
   state.messages.push(assistant);
   renderMessages();
@@ -932,20 +1070,17 @@ function stopStreaming() {
   if (state.abortController) state.abortController.abort();
 }
 
-/* --------------------------------- Toggles ------------------------------- */
-
 function updateToggles() {
   els.kbToggle.classList.toggle("active", state.kbEnabled);
   els.kbToggle.setAttribute("aria-pressed", String(state.kbEnabled));
-  els.kbToggle.querySelector("em").textContent = state.kbEnabled ? "开" : "关";
   els.toolsToggle.classList.toggle("active", state.toolsEnabled);
   els.toolsToggle.setAttribute("aria-pressed", String(state.toolsEnabled));
-  els.toolsToggle.querySelector("em").textContent = state.toolsEnabled ? "开" : "关";
-  els.kbSidebarBadge.textContent = state.kbEnabled ? "默认开启" : "已关闭";
+  els.kbSidebarBadge.textContent = state.kbEnabled ? "已开启" : "已关闭";
   if (state.activeConversation) {
     state.activeConversation.use_knowledge_base = state.kbEnabled;
     state.activeConversation.enable_tools = state.toolsEnabled;
   }
+  updateSessionChips();
 }
 
 async function persistConversationToggle() {
@@ -960,7 +1095,50 @@ async function persistConversationToggle() {
   }
 }
 
-/* ------------------------------- Knowledge base --------------------------- */
+function renderImagePreviews() {
+  if (!state.pendingImages.length) {
+    els.imagePreviewRow.innerHTML = "";
+    return;
+  }
+  els.imagePreviewRow.innerHTML = state.pendingImages
+    .map(
+      (image, index) => `
+      <div class="image-preview">
+        <img src="${escapeHtml(image.url)}" alt="${escapeHtml(image.filename || "图片")}" />
+        <button type="button" data-remove-image="${index}" aria-label="移除图片">✕</button>
+      </div>`,
+    )
+    .join("");
+}
+
+async function addImageFiles(fileList) {
+  const files = Array.from(fileList || []).filter((file) => String(file.type || "").startsWith("image/"));
+  if (!files.length) {
+    toast("请上传 JPEG、PNG、GIF 或 WEBP 图片", "error");
+    return;
+  }
+  const maxBytes = Number(state.config?.max_chat_image_bytes || 10 * 1024 * 1024);
+  const maxCount = Number(state.config?.max_chat_images_per_message || 8);
+  for (const file of files) {
+    if (state.pendingImages.length >= maxCount) {
+      toast(`每条消息最多 ${maxCount} 张图片`, "error");
+      break;
+    }
+    if (file.size > maxBytes) {
+      toast(`${file.name} 超过 ${formatBytes(maxBytes)} 上限`, "error");
+      continue;
+    }
+    const form = new FormData();
+    form.append("file", file, file.name || "pasted-image.png");
+    try {
+      const meta = await requestJson("/api/chat/attachments", { method: "POST", body: form });
+      state.pendingImages.push(meta);
+    } catch (error) {
+      toast(`图片上传失败：${getErrorMessage(error)}`, "error");
+    }
+  }
+  renderImagePreviews();
+}
 
 function componentIsOk(name) {
   return Boolean(state.health?.components?.[name]?.ok);
@@ -976,28 +1154,21 @@ function renderKbBanner() {
   const labels = { postgresql: "PostgreSQL", redis: "Redis/Celery", milvus: "Milvus", neo4j: "Neo4j", minio: "MinIO" };
   if (down.length) {
     els.kbServiceBanner.classList.remove("ok");
-    els.kbServiceBanner.textContent = `部分基础设施离线：${down.map((name) => labels[name]).join("、")}。请在项目目录启动对应服务后重试。`;
+    els.kbServiceBanner.textContent = `部分基础设施离线：${down.map((name) => labels[name]).join("、")}。`;
     return;
   }
   if (!state.config?.bailian_configured) {
     els.kbServiceBanner.classList.remove("ok");
-    els.kbServiceBanner.textContent = "PostgreSQL / Redis / Milvus / Neo4j / MinIO 均已在线；请填写 DASHSCOPE_API_KEY 并重启后端以启用百炼 Embedding、Rerank 与图谱抽取。";
+    els.kbServiceBanner.textContent = "基础设施已在线；请填写 DASHSCOPE_API_KEY 并重启后端以启用百炼 Embedding、Rerank 与图谱抽取。";
     return;
   }
   els.kbServiceBanner.classList.add("ok");
-  els.kbServiceBanner.textContent = "本地知识库已就绪：原始文件存入 MinIO，结构化信息存入 PostgreSQL，切片与向量存入 Milvus，实体关系存入 Neo4j，解析任务由 Redis + Celery 调度。";
+  els.kbServiceBanner.textContent = "本地知识库已就绪：原始文件存入 MinIO，结构化信息存入 PostgreSQL，切片与向量存入 Milvus，实体关系存入 Neo4j。";
 }
 
 function renderKbStats(stats) {
-  const rows = [
-    ["文档", stats.documents],
-    ["切片", stats.chunks],
-    ["实体", stats.entities],
-    ["关系", stats.relations],
-  ];
-  els.kbStats.innerHTML = rows
-    .map(([label, value]) => `<div class="stat-card"><strong>${Number(value || 0)}</strong><span>${label}</span></div>`)
-    .join("");
+  const rows = [["文档", stats.documents], ["切片", stats.chunks], ["实体", stats.entities], ["关系", stats.relations]];
+  els.kbStats.innerHTML = rows.map(([label, value]) => `<div class="stat-card"><strong>${Number(value || 0)}</strong><span>${label}</span></div>`).join("");
 }
 
 async function loadKbStats() {
@@ -1009,16 +1180,11 @@ async function loadKbStats() {
   }
 }
 
-const DOC_STATUS_LABELS = {
-  queued: "排队中",
-  processing: "解析中",
-  completed: "已完成",
-  failed: "失败",
-};
+const DOC_STATUS_LABELS = { queued: "排队中", processing: "解析中", completed: "已完成", failed: "失败" };
 
 function renderDocuments() {
   if (!state.documents.length) {
-    els.docList.innerHTML = `<div class="doc-empty">知识库中还没有文档。<br />上传原文后，系统会自动解析切片、向量化并抽取实体关系。</div>`;
+    els.docList.innerHTML = `<div class="doc-empty">知识库中还没有文档。</div>`;
     return;
   }
   els.docList.innerHTML = state.documents
@@ -1032,17 +1198,14 @@ function renderDocuments() {
           <div class="doc-icon">${escapeHtml(suffix)}</div>
           <div class="doc-main">
             <div class="doc-name" title="${escapeHtml(doc.original_filename || doc.filename)}">${escapeHtml(doc.filename)}</div>
-            <div class="doc-meta">
-              <span class="status-badge ${escapeHtml(status)}">${escapeHtml(DOC_STATUS_LABELS[status] || status)}</span>
-              ${formatBytes(doc.size_bytes)} · ${Number(doc.chunk_count || 0)} 切片 · ${Number(doc.entity_count || 0)} 实体 · ${Number(doc.relation_count || 0)} 关系
-            </div>
+            <div class="doc-meta"><span class="status-badge">${escapeHtml(DOC_STATUS_LABELS[status] || status)}</span> ${formatBytes(doc.size_bytes)}</div>
             ${doc.error ? `<div class="doc-error">${escapeHtml(doc.error)}</div>` : ""}
             ${pending ? `<div class="doc-progress"><span style="width:${progress}%"></span></div>` : ""}
           </div>
           <div class="doc-actions">
             <button class="doc-action" type="button" data-action="download" title="下载原始文件">⇩</button>
             <button class="doc-action" type="button" data-action="reindex" title="重新解析">↻</button>
-            <button class="doc-action danger" type="button" data-action="delete" title="删除文档">✕</button>
+            <button class="doc-action" type="button" data-action="delete" title="删除文档">✕</button>
           </div>
         </div>`;
     })
@@ -1077,15 +1240,6 @@ function closeKbDrawer() {
   els.kbDrawer.setAttribute("aria-hidden", "true");
 }
 
-function addUploadChip(name, status, detail = "") {
-  const chip = document.createElement("span");
-  chip.className = `upload-chip ${status}`;
-  chip.textContent = status === "uploading" ? `${name} · 上传中…` : status === "success" ? `${name} · 已入队` : `${name} · ${detail || "上传失败"}`;
-  els.uploadQueue.appendChild(chip);
-  if (status !== "uploading") window.setTimeout(() => chip.remove(), 6500);
-  return chip;
-}
-
 async function uploadFiles(files) {
   const list = Array.from(files || []);
   if (!list.length) return;
@@ -1095,18 +1249,22 @@ async function uploadFiles(files) {
       toast(`${file.name} 超过 ${formatBytes(maxBytes)} 上限`, "error");
       continue;
     }
-    addUploadChip(file.name, "uploading");
+    const chip = document.createElement("span");
+    chip.className = "upload-chip";
+    chip.textContent = `${file.name} · 上传中…`;
+    els.uploadQueue.appendChild(chip);
     const form = new FormData();
     form.append("file", file);
     form.append("knowledge_base_id", KB_ID);
     try {
       await requestJson("/api/knowledge/documents", { method: "POST", body: form });
-      addUploadChip(file.name, "success");
+      chip.textContent = `${file.name} · 已入队`;
       toast(`${file.name} 已上传并进入解析队列`, "success");
     } catch (error) {
-      addUploadChip(file.name, "failed");
+      chip.textContent = `${file.name} · 失败`;
       toast(`${file.name} 上传失败：${getErrorMessage(error)}`, "error");
     }
+    window.setTimeout(() => chip.remove(), 6500);
   }
   openKbDrawer();
 }
@@ -1115,9 +1273,8 @@ async function deleteDocument(documentId) {
   const doc = state.documents.find((item) => item.id === documentId);
   if (!window.confirm(`删除文档「${doc?.filename || documentId}」及其切片、向量和图谱数据？`)) return;
   try {
-    const result = await requestJson(`/api/knowledge/documents/${documentId}`, { method: "DELETE" });
-    if (result?.warnings?.length) toast(`已删除，但有警告：${result.warnings.join("；")}`, "error");
-    else toast("文档及其索引数据已删除", "success");
+    await requestJson(`/api/knowledge/documents/${documentId}`, { method: "DELETE" });
+    toast("文档及其索引数据已删除", "success");
     await Promise.all([loadDocuments(), loadKbStats(), loadHealth()]);
   } catch (error) {
     toast(`删除文档失败：${getErrorMessage(error)}`, "error");
@@ -1138,10 +1295,6 @@ async function queryKnowledge(event) {
   event.preventDefault();
   const query = els.kbQueryInput.value.trim();
   if (!query) return;
-  if (!state.config?.bailian_configured) {
-    toast("请先在 .env 中填写 DASHSCOPE_API_KEY 并重启后端", "error");
-    return;
-  }
   els.kbQueryResults.innerHTML = `<div class="doc-empty">正在检索并重排…</div>`;
   try {
     const result = await requestJson("/api/knowledge/query", {
@@ -1154,80 +1307,120 @@ async function queryKnowledge(event) {
     }
     els.kbQueryResults.innerHTML = result.hits
       .map(
-        (hit) => `
-        <div class="kb-result">
-          <div class="kb-result-head"><span>${escapeHtml(hit.filename || "文档")}${hit.chunk_index !== null && hit.chunk_index !== undefined ? ` · #${escapeHtml(hit.chunk_index)}` : ""}</span><span>${Number(hit.score || 0).toFixed(3)} · ${escapeHtml(hit.score_type || "vector")}</span></div>
-          <p>${escapeHtml(hit.content || "")}</p>
-        </div>`,
+        (hit) => `<div class="kb-result"><div class="kb-result-head"><span>${escapeHtml(hit.filename || "文档")}</span><span>${Number(hit.score || 0).toFixed(3)}</span></div><p>${escapeHtml(hit.content || "")}</p></div>`,
       )
       .join("");
   } catch (error) {
     els.kbQueryResults.innerHTML = `<div class="doc-empty">检索失败：${escapeHtml(getErrorMessage(error))}</div>`;
-    toast(`检索失败：${getErrorMessage(error)}`, "error");
   }
 }
-
-/* ---------------------------- Workspace / settings ------------------------ */
 
 async function loadProjects() {
   try {
     state.projects = await requestJson("/api/projects");
-    if (state.projectId && !state.projects.some((item) => item.id === state.projectId)) state.projectId = "";
-    const options = [`<option value="">全部项目</option>`]
-      .concat(state.projects.map((project) => `<option value="${escapeHtml(project.id)}">${escapeHtml(project.name)} (${project.conversation_count})</option>`))
-      .join("");
-    els.projectSelect.innerHTML = options;
-    els.projectSelect.value = state.projectId;
-    els.projectDeleteBtn.disabled = !state.projectId;
+    if (state.projectId && !state.projects.some((item) => item.id === state.projectId)) {
+      state.projectId = "";
+      localStorage.removeItem(STORAGE_PROJECT);
+    }
+    renderProjects();
     updateProjectLabel();
+    updateWelcome();
   } catch (error) {
     toast(`读取项目失败：${getErrorMessage(error)}`, "error");
   }
 }
 
 function updateProjectLabel() {
-  const project = state.projects.find((item) => item.id === state.projectId);
+  const project = currentProject();
   els.projectLabel.textContent = project ? project.name : "未选择项目";
   els.projectInstructions.disabled = !project;
   els.projectInstructions.value = project?.instructions || "";
 }
 
-async function createProject() {
-  const name = window.prompt("新建项目名称", "");
-  if (name === null || !name.trim()) return;
-  try {
-    const project = await requestJson("/api/projects", {
-      method: "POST",
-      body: { name: name.trim(), instructions: "" },
-    });
-    state.projectId = project.id;
-    await loadProjects();
-    await loadConversations();
-    toast(`项目「${project.name}」已创建，可点击「对话设置」填写项目指令`, "success");
-  } catch (error) {
-    toast(`创建项目失败：${getErrorMessage(error)}`, "error");
-  }
+async function selectProject(projectId) {
+  if (state.streaming) stopStreaming();
+  state.projectId = projectId;
+  localStorage.setItem(STORAGE_PROJECT, projectId);
+  state.activeId = null;
+  state.activeConversation = null;
+  state.messages = [];
+  els.chatTitle.textContent = "新聊天";
+  renderProjects();
+  renderMessages();
+  updateProjectLabel();
+  updateWelcome();
+  await loadConversations();
 }
 
-async function deleteCurrentProject() {
-  if (!state.projectId) return;
-  const project = state.projects.find((item) => item.id === state.projectId);
-  if (!window.confirm(`删除项目「${project?.name || ""}」？项目内对话会保留并移出项目。`)) return;
+async function deleteProject(projectId) {
+  const project = state.projects.find((item) => item.id === projectId);
+  if (!window.confirm(`删除项目「${project?.name || ""}」？项目内对话会保留，但不再属于该文件夹。`)) return;
   try {
-    await requestJson(`/api/projects/${state.projectId}`, { method: "DELETE" });
-    state.projectId = "";
-    await Promise.all([loadProjects(), loadConversations(), loadMemories()]);
-    toast("项目已删除，相关对话已保留", "success");
+    await requestJson(`/api/projects/${projectId}`, { method: "DELETE" });
+    if (state.projectId === projectId) {
+      state.projectId = "";
+      localStorage.removeItem(STORAGE_PROJECT);
+      newChat();
+    }
+    await Promise.all([loadProjects(), loadConversations()]);
+    toast("项目已删除", "success");
   } catch (error) {
     toast(`删除项目失败：${getErrorMessage(error)}`, "error");
   }
 }
 
-function handleProjectChange() {
-  state.projectId = els.projectSelect.value || "";
-  els.projectDeleteBtn.disabled = !state.projectId;
-  updateProjectLabel();
-  loadConversations();
+async function openFolderPicker() {
+  els.folderModal.classList.remove("hidden");
+  els.folderModal.setAttribute("aria-hidden", "false");
+  try {
+    const data = await requestJson("/api/fs/roots");
+    state.folderBrowser.roots = data.roots || [];
+    els.folderRoots.innerHTML = state.folderBrowser.roots
+      .map((root) => `<button class="folder-root" type="button" data-path="${escapeHtml(root.path)}">${escapeHtml(root.name)}</button>`)
+      .join("");
+    const initial = state.folderBrowser.roots[0]?.path;
+    if (initial) await browseFolder(initial);
+  } catch (error) {
+    toast(`读取本机文件夹失败：${getErrorMessage(error)}`, "error");
+  }
+}
+
+function closeFolderPicker() {
+  els.folderModal.classList.add("hidden");
+  els.folderModal.setAttribute("aria-hidden", "true");
+}
+
+async function browseFolder(path) {
+  try {
+    const data = await requestJson(`/api/fs/list?path=${encodeURIComponent(path)}`);
+    state.folderBrowser.path = data.path;
+    state.folderBrowser.parent = data.parent;
+    els.folderPath.textContent = data.path;
+    els.folderConfirm.disabled = !data.path;
+    els.folderList.innerHTML = data.entries.length
+      ? data.entries
+          .map((entry) => `<button class="folder-item" type="button" data-path="${escapeHtml(entry.path)}">${escapeHtml(entry.name)}</button>`)
+          .join("")
+      : `<div class="folder-empty">这个文件夹里没有可进入的子目录，可以直接使用当前文件夹。</div>`;
+  } catch (error) {
+    toast(`打开文件夹失败：${getErrorMessage(error)}`, "error");
+  }
+}
+
+async function confirmFolder() {
+  if (!state.folderBrowser.path) return;
+  try {
+    const project = await requestJson("/api/projects", {
+      method: "POST",
+      body: { folder_path: state.folderBrowser.path },
+    });
+    closeFolderPicker();
+    await loadProjects();
+    await selectProject(project.id);
+    toast(`已选择项目「${project.name}」`, "success");
+  } catch (error) {
+    toast(`创建项目失败：${getErrorMessage(error)}`, "error");
+  }
 }
 
 async function loadPreferences() {
@@ -1240,7 +1433,7 @@ async function loadPreferences() {
 
 function renderMemories() {
   if (!state.memories.length) {
-    els.memoryList.innerHTML = `<div class="doc-empty">还没有长期记忆。你可以在这里手动添加，或直接告诉助手“请记住……”让它调用记忆工具。</div>`;
+    els.memoryList.innerHTML = `<div class="doc-empty">还没有长期记忆。</div>`;
     return;
   }
   els.memoryList.innerHTML = state.memories
@@ -1249,7 +1442,7 @@ function renderMemories() {
       <div class="memory-item" data-id="${escapeHtml(memory.id)}">
         <span class="memory-category">${escapeHtml(memory.category || "preference")}</span>
         <span class="memory-content">${escapeHtml(memory.content)}</span>
-        <button class="doc-action danger" type="button" data-action="delete-memory" title="删除记忆">✕</button>
+        <button class="doc-action" type="button" data-action="delete-memory" title="删除记忆">✕</button>
       </div>`,
     )
     .join("");
@@ -1269,10 +1462,7 @@ async function addMemory(event) {
   const content = els.memoryInput.value.trim();
   if (!content) return;
   try {
-    await requestJson("/api/memories", {
-      method: "POST",
-      body: { content, category: "preference" },
-    });
+    await requestJson("/api/memories", { method: "POST", body: { content, category: "preference" } });
     els.memoryInput.value = "";
     await loadMemories();
     toast("已保存长期记忆", "success");
@@ -1290,21 +1480,55 @@ async function deleteMemory(memoryId) {
   }
 }
 
-async function openSettings() {
+function showSettingsPane(pane) {
+  state.settingsPane = pane === "archived" ? "archived" : "conversation";
+  document.querySelectorAll(".settings-nav-btn").forEach((button) => {
+    button.classList.toggle("active", button.dataset.settingsPane === state.settingsPane);
+  });
+  $("settings-pane-conversation").classList.toggle("hidden", state.settingsPane !== "conversation");
+  $("settings-pane-archived").classList.toggle("hidden", state.settingsPane !== "archived");
+  if (state.settingsPane === "archived") loadArchived();
+}
+
+async function loadArchived() {
+  try {
+    state.archived = await requestJson("/api/conversations?archived=true&limit=200");
+    if (!state.archived.length) {
+      els.archivedList.innerHTML = `<div class="doc-empty">还没有已归档会话。</div>`;
+      return;
+    }
+    els.archivedList.innerHTML = state.archived
+      .map((conversation) => {
+        const project = state.projects.find((item) => item.id === conversation.project_id);
+        return `
+        <div class="archived-item" data-id="${escapeHtml(conversation.id)}">
+          <div class="archived-main">
+            <span class="archived-title">${escapeHtml(conversation.title || "新聊天")}</span>
+            <span class="archived-meta">${escapeHtml(project?.name || "未归属项目")} · ${escapeHtml(formatTime(conversation.updated_at))}</span>
+          </div>
+          <div class="archived-actions">
+            <button class="ghost-btn small" type="button" data-action="restore">恢复</button>
+            <button class="ghost-btn small" type="button" data-action="delete">删除</button>
+          </div>
+        </div>`;
+      })
+      .join("");
+  } catch (error) {
+    toast(`读取已归档会话失败：${getErrorMessage(error)}`, "error");
+  }
+}
+
+async function openSettings(pane = "conversation") {
   state.modalOpen = true;
   els.settingsModal.classList.remove("hidden");
   els.settingsModal.setAttribute("aria-hidden", "false");
   if (!state.preferences) await loadPreferences();
   await loadMemories();
-  const conversation = state.activeConversation;
-  els.systemPrompt.value = conversation?.system_prompt || state.draftSystemPrompt || "";
-  const temperature = conversation?.temperature ?? state.draftTemperature ?? 0.7;
-  els.temperature.value = String(Math.max(0, Math.min(1.5, Number(temperature))));
-  els.temperatureOutput.textContent = Number(els.temperature.value).toFixed(1);
   els.globalInstructions.value = state.preferences?.custom_instructions || "";
   els.memoryEnabled.checked = state.preferences?.memory_enabled !== false;
   updateProjectLabel();
   updateModelUi();
+  showSettingsPane(pane);
 }
 
 function closeSettings() {
@@ -1315,54 +1539,94 @@ function closeSettings() {
 
 async function saveSettings(event) {
   event.preventDefault();
-  const temperature = Number(els.temperature.value);
-  const systemPrompt = els.systemPrompt.value.trim();
-  const globalInstructions = els.globalInstructions.value.trim();
-  const memoryEnabled = els.memoryEnabled.checked;
-  const project = state.projects.find((item) => item.id === state.projectId);
-  const projectInstructions = project ? els.projectInstructions.value.trim() : "";
+  const project = currentProject();
   try {
     const tasks = [
       requestJson("/api/workspace/preferences", {
         method: "PATCH",
-        body: { custom_instructions: globalInstructions, memory_enabled: memoryEnabled },
+        body: {
+          custom_instructions: els.globalInstructions.value.trim(),
+          memory_enabled: els.memoryEnabled.checked,
+        },
       }),
     ];
     if (project) {
       tasks.push(
         requestJson(`/api/projects/${project.id}`, {
           method: "PATCH",
-          body: { instructions: projectInstructions },
+          body: { instructions: els.projectInstructions.value.trim() },
         }),
       );
-    }
-    if (state.activeId) {
-      tasks.push(
-        requestJson(`/api/conversations/${state.activeId}`, {
-          method: "PATCH",
-          body: { system_prompt: systemPrompt || null, temperature },
-        }),
-      );
-      state.activeConversation = {
-        ...state.activeConversation,
-        system_prompt: systemPrompt || null,
-        temperature,
-      };
-    } else {
-      state.draftSystemPrompt = systemPrompt || null;
-      state.draftTemperature = temperature;
     }
     const results = await Promise.all(tasks);
     state.preferences = results[0];
-    if (project) project.instructions = projectInstructions;
+    if (project) project.instructions = els.projectInstructions.value.trim();
     closeSettings();
-    toast("对话设置与工作区偏好已保存", "success");
+    toast("设置已保存", "success");
   } catch (error) {
     toast(`保存设置失败：${getErrorMessage(error)}`, "error");
   }
 }
 
-/* ---------------------------------- Health -------------------------------- */
+function openPromptPopover() {
+  els.sessionPrompt.value = currentPrompt();
+  els.promptPopover.classList.remove("hidden");
+  els.temperaturePopover.classList.add("hidden");
+  els.sessionPrompt.focus();
+}
+
+function openTemperaturePopover() {
+  const temperature = currentTemperature();
+  els.sessionTemperature.value = String(temperature);
+  els.temperatureOutput.textContent = temperature.toFixed(1);
+  els.temperaturePopover.classList.remove("hidden");
+  els.promptPopover.classList.add("hidden");
+}
+
+function closePopovers() {
+  els.promptPopover.classList.add("hidden");
+  els.temperaturePopover.classList.add("hidden");
+}
+
+async function saveSessionPrompt() {
+  const prompt = els.sessionPrompt.value.trim();
+  try {
+    if (state.activeId) {
+      const detail = await requestJson(`/api/conversations/${state.activeId}`, {
+        method: "PATCH",
+        body: { system_prompt: prompt || null },
+      });
+      state.activeConversation = { ...state.activeConversation, ...detail };
+    } else {
+      state.draftSystemPrompt = prompt || null;
+    }
+    updateSessionChips();
+    closePopovers();
+    toast("系统提示词只对当前会话生效", "success");
+  } catch (error) {
+    toast(`保存提示词失败：${getErrorMessage(error)}`, "error");
+  }
+}
+
+async function saveSessionTemperature() {
+  const temperature = Number(els.sessionTemperature.value);
+  try {
+    if (state.activeId) {
+      const detail = await requestJson(`/api/conversations/${state.activeId}`, {
+        method: "PATCH",
+        body: { temperature },
+      });
+      state.activeConversation = { ...state.activeConversation, ...detail };
+    } else {
+      state.draftTemperature = temperature;
+    }
+    updateSessionChips();
+    closePopovers();
+    toast("温度只对当前会话生效", "success");
+  } catch (error) {
+    toast(`保存温度失败：${getErrorMessage(error)}`, "error");
+  }
+}
 
 async function loadHealth() {
   try {
@@ -1370,10 +1634,9 @@ async function loadHealth() {
     const ok = state.health.status === "ok";
     els.healthDot.className = `health-dot ${ok ? "ok" : "degraded"}`;
     els.healthText.textContent = ok ? "全部服务在线" : "部分服务异常";
-    const details = Object.entries(state.health.components || {})
+    els.healthPill.title = Object.entries(state.health.components || {})
       .map(([name, component]) => `${name}: ${component.ok ? "ok" : component.detail}`)
       .join("\n");
-    els.healthPill.title = details;
     renderKbBanner();
   } catch (error) {
     els.healthDot.className = "health-dot degraded";
@@ -1382,14 +1645,20 @@ async function loadHealth() {
   }
 }
 
-/* ---------------------------------- Events -------------------------------- */
-
 function bindEvents() {
   $("theme-toggle").addEventListener("click", toggleTheme);
-  $("new-chat-btn").addEventListener("click", newChat);
-  $("menu-btn").addEventListener("click", openSidebar);
+  $("new-chat-btn").addEventListener("click", () => {
+    if (!state.projectId) {
+      toast("请先选择一个本地文件夹作为项目");
+      openFolderPicker();
+      return;
+    }
+    newChat();
+  });
+  $("menu-btn").addEventListener("click", toggleSidebar);
   $("sidebar-close").addEventListener("click", closeSidebar);
   els.sidebarOverlay.addEventListener("click", closeSidebar);
+  window.addEventListener("resize", applySidebarState);
   $("refresh-conversations").addEventListener("click", loadConversations);
   els.conversationSearch.addEventListener("input", scheduleConversationSearch);
   $("refresh-models").addEventListener("click", () => loadModels(true));
@@ -1415,9 +1684,28 @@ function bindEvents() {
       sendMessage();
     }
   });
+  els.promptInput.addEventListener("paste", async (event) => {
+    const files = [];
+    for (const item of event.clipboardData?.items || []) {
+      if (item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    if (files.length) {
+      event.preventDefault();
+      await addImageFiles(files);
+    }
+  });
   els.stopBtn.addEventListener("click", stopStreaming);
   document.querySelectorAll(".suggestion-card").forEach((button) => {
-    button.addEventListener("click", () => sendMessage(button.dataset.prompt || ""));
+    button.addEventListener("click", () => {
+      if (!state.projectId) {
+        openFolderPicker();
+        return;
+      }
+      sendMessage(button.dataset.prompt || "");
+    });
   });
 
   els.messages.addEventListener("click", async (event) => {
@@ -1429,7 +1717,7 @@ function bindEvents() {
         copyCode.textContent = "已复制";
         window.setTimeout(() => (copyCode.textContent = "复制"), 1200);
       } catch {
-        toast("复制失败，请手动选择代码", "error");
+        toast("复制失败", "error");
       }
       return;
     }
@@ -1445,13 +1733,10 @@ function bindEvents() {
       } catch {
         toast("复制失败", "error");
       }
-    } else if (action === "regenerate") {
-      regenerateLast();
-    } else if (action === "edit") {
+    } else if (action === "regenerate") regenerateLast();
+    else if (action === "edit") {
       const edited = window.prompt("编辑消息后重新发送", message.content);
-      if (edited !== null && edited.trim() && edited.trim() !== message.content) {
-        editAndResend(message.id, edited.trim());
-      }
+      if (edited !== null && edited.trim() && edited.trim() !== message.content) editAndResend(message.id, edited.trim());
     }
   });
 
@@ -1459,37 +1744,51 @@ function bindEvents() {
     const item = event.target.closest(".conversation-item");
     if (!item) return;
     const actionButton = event.target.closest(".conv-action");
+    const row = state.conversations.find((entry) => entry.id === item.dataset.id);
     if (actionButton) {
-      const row = state.conversations.find((entry) => entry.id === item.dataset.id);
       if (actionButton.dataset.action === "rename") renameConversation(item.dataset.id, row?.title);
       if (actionButton.dataset.action === "archive") archiveConversation(item.dataset.id);
-      if (actionButton.dataset.action === "delete") deleteConversation(item.dataset.id);
+      if (actionButton.dataset.action === "delete") deleteConversation(item.dataset.id, row?.title);
       return;
     }
     openConversation(item.dataset.id);
   });
-  els.conversationList.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      const item = event.target.closest(".conversation-item");
-      if (item) openConversation(item.dataset.id);
+
+  els.projectList.addEventListener("click", (event) => {
+    const item = event.target.closest(".project-item");
+    if (!item) return;
+    const actionButton = event.target.closest(".project-action");
+    if (actionButton?.dataset.action === "delete") {
+      deleteProject(item.dataset.id);
+      return;
     }
+    selectProject(item.dataset.id);
   });
 
   $("open-kb-btn").addEventListener("click", openKbDrawer);
   document.querySelectorAll('[data-close="kb"]').forEach((element) => element.addEventListener("click", closeKbDrawer));
   $("refresh-docs").addEventListener("click", () => Promise.all([loadDocuments(), loadKbStats()]));
-  const uploadTrigger = $("upload-trigger");
-  uploadTrigger.addEventListener("click", () => els.fileInput.click());
+  $("upload-trigger").addEventListener("click", () => els.fileInput.click());
   els.fileInput.addEventListener("change", () => {
-    uploadFiles(els.fileInput.files);
+    addImageFiles(els.fileInput.files);
     els.fileInput.value = "";
   });
-  els.uploadZone.addEventListener("click", () => els.fileInput.click());
+  els.composer.addEventListener("dragover", (event) => event.preventDefault());
+  els.composer.addEventListener("drop", (event) => {
+    event.preventDefault();
+    const images = Array.from(event.dataTransfer?.files || []).filter((file) => file.type.startsWith("image/"));
+    if (images.length) addImageFiles(images);
+  });
+  els.uploadZone.addEventListener("click", () => els.kbFileInput.click());
   els.uploadZone.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      els.fileInput.click();
+      els.kbFileInput.click();
     }
+  });
+  els.kbFileInput.addEventListener("change", () => {
+    uploadFiles(els.kbFileInput.files);
+    els.kbFileInput.value = "";
   });
   for (const name of ["dragenter", "dragover"]) {
     els.uploadZone.addEventListener(name, (event) => {
@@ -1504,23 +1803,16 @@ function bindEvents() {
     });
   }
   els.uploadZone.addEventListener("drop", (event) => uploadFiles(event.dataTransfer?.files));
-  document.addEventListener("dragover", (event) => event.preventDefault());
-  document.addEventListener("drop", (event) => {
-    event.preventDefault();
-    if (event.dataTransfer?.files?.length && !event.target.closest("#upload-zone")) uploadFiles(event.dataTransfer.files);
-  });
   els.docList.addEventListener("click", (event) => {
     const button = event.target.closest(".doc-action");
     if (!button) return;
-    const item = button.closest(".doc-item");
-    const documentId = item?.dataset.id;
+    const documentId = button.closest(".doc-item")?.dataset.id;
     if (!documentId) return;
     if (button.dataset.action === "delete") deleteDocument(documentId);
     else if (button.dataset.action === "reindex") reindexDocument(documentId);
     else if (button.dataset.action === "download") {
       const anchor = document.createElement("a");
       anchor.href = `/api/knowledge/documents/${encodeURIComponent(documentId)}/download`;
-      anchor.download = "";
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
@@ -1528,63 +1820,96 @@ function bindEvents() {
   });
   els.kbQueryForm.addEventListener("submit", queryKnowledge);
 
-  $("open-settings-btn").addEventListener("click", openSettings);
-  $("chat-settings-btn").addEventListener("click", openSettings);
+  $("open-app-settings-btn").addEventListener("click", () => openSettings("conversation"));
   document.querySelectorAll('[data-close="settings"]').forEach((element) => element.addEventListener("click", closeSettings));
-  els.settingsForm.addEventListener("submit", saveSettings);
-  els.temperature.addEventListener("input", () => {
-    els.temperatureOutput.textContent = Number(els.temperature.value).toFixed(1);
+  document.querySelectorAll(".settings-nav-btn").forEach((button) => {
+    button.addEventListener("click", () => showSettingsPane(button.dataset.settingsPane));
   });
+  els.settingsForm.addEventListener("submit", saveSettings);
   els.memoryForm.addEventListener("submit", addMemory);
   els.memoryList.addEventListener("click", (event) => {
     const button = event.target.closest('[data-action="delete-memory"]');
     if (button) deleteMemory(button.closest(".memory-item")?.dataset.id);
   });
-  els.projectSelect.addEventListener("change", handleProjectChange);
-  els.projectCreateBtn.addEventListener("click", createProject);
-  els.projectDeleteBtn.addEventListener("click", deleteCurrentProject);
+  els.archivedList.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-action]");
+    const item = event.target.closest(".archived-item");
+    if (!button || !item) return;
+    const row = state.archived.find((entry) => entry.id === item.dataset.id);
+    if (button.dataset.action === "restore") restoreConversation(item.dataset.id);
+    if (button.dataset.action === "delete") deleteConversation(item.dataset.id, row?.title);
+  });
   els.exportBtn.addEventListener("click", exportActiveConversation);
+
+  $("prompt-settings-btn").addEventListener("click", openPromptPopover);
+  $("temperature-settings-btn").addEventListener("click", openTemperaturePopover);
+  document.querySelectorAll('[data-close="prompt"], [data-close="temperature"]').forEach((element) => {
+    element.addEventListener("click", closePopovers);
+  });
+  $("save-session-prompt").addEventListener("click", saveSessionPrompt);
+  $("save-session-temperature").addEventListener("click", saveSessionTemperature);
+  els.sessionTemperature.addEventListener("input", () => {
+    els.temperatureOutput.textContent = Number(els.sessionTemperature.value).toFixed(1);
+  });
+  els.imagePreviewRow.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-remove-image]");
+    if (!button) return;
+    state.pendingImages.splice(Number(button.dataset.removeImage), 1);
+    renderImagePreviews();
+  });
+
+  $("project-create-btn").addEventListener("click", openFolderPicker);
+  els.welcomePick.addEventListener("click", openFolderPicker);
+  document.querySelectorAll('[data-close="folder"]').forEach((element) => element.addEventListener("click", closeFolderPicker));
+  els.folderRoots.addEventListener("click", (event) => {
+    const button = event.target.closest(".folder-root");
+    if (button?.dataset.path) browseFolder(button.dataset.path);
+  });
+  els.folderList.addEventListener("click", (event) => {
+    const button = event.target.closest(".folder-item");
+    if (button?.dataset.path) browseFolder(button.dataset.path);
+  });
+  $("folder-up-btn").addEventListener("click", () => {
+    if (state.folderBrowser.parent) browseFolder(state.folderBrowser.parent);
+  });
+  els.folderConfirm.addEventListener("click", confirmFolder);
 
   document.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
-      newChat();
+      if (!state.projectId) openFolderPicker();
+      else newChat();
     }
     if (event.key === "Escape") {
-      closeSidebar();
+      if (isMobileLayout()) closeSidebar();
       closeKbDrawer();
       closeSettings();
+      closeFolderPicker();
+      closePopovers();
     }
   });
 }
 
-/* ----------------------------------- Init --------------------------------- */
-
 async function init() {
   initTheme();
+  applySidebarState();
   bindEvents();
   updateComposerState();
   updateToggles();
+  updateWelcome();
   els.modelSelect.disabled = true;
   els.modelSelect.innerHTML = `<option value="">正在加载配置…</option>`;
   try {
     state.config = await requestJson("/api/config");
     state.kbEnabled = state.config.default_use_knowledge_base !== false;
-    state.toolsEnabled = true;
     updateToggles();
     showConfigWarning();
   } catch (error) {
     showConfigWarning();
     toast(`读取应用配置失败：${getErrorMessage(error)}`, "error");
   }
-  await Promise.allSettled([
-    loadProjects(),
-    loadPreferences(),
-    loadConversations(),
-    loadModels(false),
-    loadHealth(),
-  ]);
-  if (state.selectedModel) els.modelSelect.value = state.selectedModel;
+  await Promise.allSettled([loadProjects(), loadPreferences(), loadModels(false), loadHealth()]);
+  await loadConversations();
   updateModelUi();
   updateComposerState();
   renderMessages();

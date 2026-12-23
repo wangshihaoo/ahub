@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
-from app.api import chat, conversations, health, knowledge, models, tasks, tools, workspace
+from app.api import attachments, chat, conversations, filesystem, health, knowledge, models, tasks, tools, workspace
 from app.config import BASE_DIR, get_settings
 from app.database import init_db, session_scope
 from app.deps import (
@@ -117,6 +117,8 @@ def create_app() -> FastAPI:
         workspace.router,
         conversations.router,
         chat.router,
+        attachments.router,
+        filesystem.router,
         knowledge.router,
         tasks.router,
     ):

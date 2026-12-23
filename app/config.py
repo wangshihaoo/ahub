@@ -87,6 +87,9 @@ class Settings(BaseSettings):
     graph_extraction_max_chunks: int = 20
 
     max_upload_bytes: int = 25 * 1024 * 1024
+    chat_attachments_dir: str = str(BASE_DIR / "data" / "chat-attachments")
+    max_chat_image_bytes: int = 10 * 1024 * 1024
+    max_chat_images_per_message: int = 8
     max_tool_rounds: int = 6
     agent_max_history_messages: int = 40
     tool_result_max_chars: int = 12000

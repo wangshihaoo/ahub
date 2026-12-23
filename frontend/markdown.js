@@ -34,11 +34,49 @@ function renderInline(escaped) {
     (_match, prefix, url) => `${prefix}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`,
   );
   value = value.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  value = value.replace(/__([^_\n]+)__/g, "<strong>$1</strong>");
+  value = value.replace(/(^|[^\w])__([^_\n]+?)__(?!\w)/g, "$1<strong>$2</strong>");
   value = value.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-  value = value.replace(/(^|[^_])_([^_\n]+)_/g, "$1<em>$2</em>");
+  value = value.replace(/(^|[^\w])_([^_\n]+?)_(?!\w)/g, "$1<em>$2</em>");
   value = value.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
   return value;
+}
+
+function splitTableRow(line) {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((cell) => cell.trim());
+}
+
+function isTableSeparator(line) {
+  const cells = splitTableRow(line);
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+}
+
+function isMarkdownTable(lines) {
+  if (lines.length < 2) return false;
+  if (!lines[0].includes("|") || !isTableSeparator(lines[1])) return false;
+  return lines.every((line) => line.includes("|"));
+}
+
+function renderTable(lines) {
+  const header = splitTableRow(lines[0]);
+  const body = lines.slice(2).map(splitTableRow);
+  const headHtml = `<thead><tr>${header.map((cell) => `<th>${cell}</th>`).join("")}</tr></thead>`;
+  const bodyHtml = body.length
+    ? `<tbody>${body.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("")}</tbody>`
+    : "";
+  return `<div class="md-table-wrap"><table>${headHtml}${bodyHtml}</table></div>`;
+}
+
+function inlineCodeToken(index) {
+  return `\uE000IC${index}\uE001`;
+}
+
+function codeBlockToken(index) {
+  return `\uE000CB${index}\uE001`;
 }
 
 export function renderMarkdown(source) {
@@ -50,16 +88,16 @@ export function renderMarkdown(source) {
   text = text.replace(/```([^\n`]*)\n?([\s\S]*?)```/g, (_match, language, code) => {
     const index = codeBlocks.length;
     codeBlocks.push({ language: language.trim(), code });
-    return `\n@@AHUB_CB_${index}@@\n`;
+    return `\n${codeBlockToken(index)}\n`;
   });
   text = text.replace(/`([^`\n]+)`/g, (_match, code) => {
     const index = inlineCodes.length;
     inlineCodes.push(code);
-    return `@@AHUB_IC_${index}@@`;
+    return inlineCodeToken(index);
   });
   text = escapeHtml(text);
   text = renderInline(text);
-  text = text.replace(/@@AHUB_IC_(\d+)@@/g, (_match, index) => {
+  text = text.replace(/\uE000IC(\d+)\uE001/g, (_match, index) => {
     const code = inlineCodes[Number(index)] ?? "";
     return `<code class="inline-code">${escapeHtml(code)}</code>`;
   });
@@ -69,7 +107,7 @@ export function renderMarkdown(source) {
   for (const rawBlock of blocks) {
     const block = rawBlock.trim();
     if (!block) continue;
-    const codeOnly = block.match(/^@@AHUB_CB_(\d+)@@$/);
+    const codeOnly = block.match(/^\uE000CB(\d+)\uE001$/);
     if (codeOnly) {
       const item = codeBlocks[Number(codeOnly[1])];
       if (item) output.push(renderCodeBlock(item.language, item.code));
@@ -104,8 +142,12 @@ export function renderMarkdown(source) {
       );
       continue;
     }
+    if (isMarkdownTable(lines)) {
+      output.push(renderTable(lines));
+      continue;
+    }
     let paragraph = lines.join("<br />");
-    paragraph = paragraph.replace(/@@AHUB_CB_(\d+)@@/g, (_match, index) => {
+    paragraph = paragraph.replace(/\uE000CB(\d+)\uE001/g, (_match, index) => {
       const item = codeBlocks[Number(index)];
       return item ? renderCodeBlock(item.language, item.code) : "";
     });

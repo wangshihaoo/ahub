@@ -21,7 +21,8 @@ from app.schemas import (
     WorkspacePreferenceRead,
     WorkspacePreferenceUpdate,
 )
-from app.services.errors import NotFoundError, UpstreamServiceError
+from app.services.errors import AppServiceError, NotFoundError, UpstreamServiceError, ValidationError
+from app.services.local_fs import normalize_existing_dir
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["workspace"])
@@ -65,16 +66,34 @@ def list_projects(db: Session = Depends(get_db)):
 @router.post("/projects", response_model=ProjectRead, status_code=201)
 def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
     try:
+        folder = normalize_existing_dir(payload.folder_path)
+        folder_path = str(folder)
+        existing = db.scalar(select(Project).where(Project.folder_path == folder_path))
+        if existing is not None:
+            count = int(
+                db.scalar(
+                    select(func.count()).select_from(Conversation).where(
+                        Conversation.project_id == existing.id,
+                        Conversation.archived.is_(False),
+                    )
+                )
+                or 0
+            )
+            return ProjectRead.model_validate(existing).model_copy(update={"conversation_count": count})
         project = Project(
-            name=payload.name,
+            name=(payload.name or folder.name or "未命名项目")[:160],
             description=payload.description.strip(),
             instructions=payload.instructions.strip(),
             color=payload.color,
+            folder_path=folder_path,
         )
         db.add(project)
         db.commit()
         db.refresh(project)
         return ProjectRead.model_validate(project)
+    except AppServiceError:
+        db.rollback()
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
         raise _db_error("创建项目", exc) from exc
@@ -86,7 +105,18 @@ def update_project(project_id: str, payload: ProjectUpdate, db: Session = Depend
         project = db.get(Project, project_id)
         if project is None:
             raise NotFoundError("项目不存在或已被删除")
-        for key, value in payload.model_dump(exclude_unset=True).items():
+        data = payload.model_dump(exclude_unset=True)
+        if "folder_path" in data and data["folder_path"]:
+            folder = normalize_existing_dir(data["folder_path"])
+            folder_path = str(folder)
+            conflict = db.scalar(
+                select(Project).where(Project.folder_path == folder_path, Project.id != project.id)
+            )
+            if conflict is not None:
+                raise ValidationError("该文件夹已经绑定到其他项目")
+            project.folder_path = folder_path
+            data.pop("folder_path", None)
+        for key, value in data.items():
             if value is not None:
                 setattr(project, key, value.strip() if isinstance(value, str) else value)
         project.updated_at = utcnow()
@@ -99,6 +129,9 @@ def update_project(project_id: str, payload: ProjectUpdate, db: Session = Depend
             or 0
         )
         return ProjectRead.model_validate(project).model_copy(update={"conversation_count": count})
+    except AppServiceError:
+        db.rollback()
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
         raise _db_error("更新项目", exc) from exc

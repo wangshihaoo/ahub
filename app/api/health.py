@@ -86,6 +86,8 @@ def runtime_config(settings: Settings = Depends(get_settings_dep)):
         "rag_top_k": settings.rag_top_k,
         "rag_rerank_top_n": settings.rag_rerank_top_n,
         "max_upload_bytes": settings.max_upload_bytes,
+        "max_chat_image_bytes": settings.max_chat_image_bytes,
+        "max_chat_images_per_message": settings.max_chat_images_per_message,
         "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
         "knowledge_base_id": "default",
         "embedding_model": settings.bailian_embedding_model,

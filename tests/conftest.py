@@ -21,6 +21,7 @@ def isolated_settings(request, tmp_path, monkeypatch):
     monkeypatch.setenv("ENABLE_LOCAL_KB_DEFAULT", "true")
     monkeypatch.setenv("INIT_EXTERNAL_SERVICES_ON_STARTUP", "false")
     monkeypatch.setenv("CELERY_TASK_ALWAYS_EAGER", "false")
+    monkeypatch.setenv("CHAT_ATTACHMENTS_DIR", str(tmp_path / "chat-attachments"))
     get_settings.cache_clear()
     clear_dependency_caches()
     database.init_db()

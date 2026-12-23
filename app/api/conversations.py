@@ -25,24 +25,33 @@ from app.schemas import (
     RegenerateRequest,
 )
 from app.services.chat_service import ChatService
-from app.services.errors import NotFoundError
+from app.services.errors import NotFoundError, ValidationError
 
 router = APIRouter(prefix="/api/conversations", tags=["conversations"])
 
 
-def _validate_project(db: Session, project_id: str | None) -> None:
-    if project_id and db.get(Project, project_id) is None:
+def _validate_project(db: Session, project_id: str | None, *, required: bool = False) -> Project | None:
+    if not project_id:
+        if required:
+            raise ValidationError("请先选择一个本地文件夹作为项目，再开始对话")
+        return None
+    project = db.get(Project, project_id)
+    if project is None:
         raise NotFoundError("项目不存在或已被删除")
+    if required and not (project.folder_path or "").strip():
+        raise ValidationError("当前项目尚未绑定本地文件夹，请重新选择文件夹")
+    return project
 
 
 @router.get("", response_model=list[ConversationSummary])
 def list_conversations(
     q: str | None = Query(default=None, max_length=200),
     project_id: str | None = Query(default=None, max_length=64),
+    archived: bool = Query(default=False),
     limit: int = Query(default=200, ge=1, le=500),
     db: Session = Depends(get_db),
 ):
-    stmt = select(Conversation).where(Conversation.archived.is_(False))
+    stmt = select(Conversation).where(Conversation.archived.is_(archived))
     if project_id is not None:
         stmt = stmt.where(Conversation.project_id == (project_id or None))
     if q and q.strip():
@@ -65,7 +74,7 @@ def create_conversation(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings_dep),
 ):
-    _validate_project(db, payload.project_id)
+    _validate_project(db, payload.project_id, required=True)
     conversation = Conversation(
         title=payload.title or "新对话",
         model=payload.model,

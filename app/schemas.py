@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ORMModel(BaseModel):
@@ -30,7 +30,13 @@ class MessageRead(ORMModel):
     usage: dict[str, Any] = Field(default_factory=dict)
     finish_reason: str | None = None
     error: str | None = None
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
     created_at: datetime
+
+    @field_validator("attachments", mode="before")
+    @classmethod
+    def _empty_attachments(cls, value):
+        return value or []
 
 
 class ConversationSummary(ORMModel):
@@ -40,6 +46,7 @@ class ConversationSummary(ORMModel):
     use_knowledge_base: bool
     enable_tools: bool
     project_id: str | None = None
+    archived: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -75,7 +82,7 @@ class ConversationUpdate(BaseModel):
 
 class ChatRequest(BaseModel):
     conversation_id: str | None = None
-    message: str = Field(min_length=1)
+    message: str = ""
     model: str | None = None
     system_prompt: str | None = None
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
@@ -83,13 +90,16 @@ class ChatRequest(BaseModel):
     enable_tools: bool = True
     knowledge_base_id: str = "default"
     max_tokens: int | None = Field(default=None, ge=1, le=32768)
+    project_id: str | None = None
+    attachment_ids: list[str] = Field(default_factory=list)
 
-    @field_validator("message")
-    @classmethod
-    def _non_blank_message(cls, value: str) -> str:
-        if not value.strip():
+    @model_validator(mode="after")
+    def _require_text_or_images(self):
+        self.message = (self.message or "").strip()
+        self.attachment_ids = [item.strip() for item in self.attachment_ids if str(item).strip()]
+        if not self.message and not self.attachment_ids:
             raise ValueError("消息不能为空")
-        return value
+        return self
 
 
 class RegenerateRequest(BaseModel):
@@ -117,16 +127,25 @@ class EditMessageRequest(BaseModel):
 
 
 class ProjectCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=160)
+    name: str | None = Field(default=None, max_length=160)
     description: str = Field(default="", max_length=4000)
     instructions: str = Field(default="", max_length=16000)
     color: str = Field(default="#0d9488", max_length=24)
+    folder_path: str = Field(min_length=1, max_length=2048)
 
     @field_validator("name")
     @classmethod
-    def _non_blank_project(cls, value: str) -> str:
+    def _strip_project_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+    @field_validator("folder_path")
+    @classmethod
+    def _non_blank_folder(cls, value: str) -> str:
         if not value.strip():
-            raise ValueError("项目名称不能为空")
+            raise ValueError("请选择一个本地文件夹作为项目")
         return value.strip()
 
 
@@ -135,6 +154,7 @@ class ProjectUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=4000)
     instructions: str | None = Field(default=None, max_length=16000)
     color: str | None = Field(default=None, max_length=24)
+    folder_path: str | None = Field(default=None, min_length=1, max_length=2048)
 
 
 class ProjectRead(ORMModel):
@@ -143,6 +163,7 @@ class ProjectRead(ORMModel):
     description: str
     instructions: str
     color: str
+    folder_path: str | None = None
     conversation_count: int = 0
     created_at: datetime
     updated_at: datetime

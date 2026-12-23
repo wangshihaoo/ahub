@@ -32,21 +32,46 @@ def test_config_static_frontend_and_missing_openai_key():
         assert "/static/app.js" in index.text
         assert "settings-global-instructions" in index.text
         assert "memory-form" in index.text
+        assert "archived-list" in index.text
+        assert "prompt-settings-btn" in index.text
+        assert "open-app-settings-btn" in index.text
         script = client.get("/static/app.js")
         assert script.status_code == 200
         assert "consumeSSE" in script.text
 
 
-def test_projects_conversation_filter_export_and_delete_project():
+def test_projects_conversation_filter_export_and_delete_project(tmp_path):
+    folder = tmp_path / "research-workspace"
+    folder.mkdir()
     with make_client() as client:
+        missing_folder = client.post("/api/projects", json={"name": "无文件夹项目"})
+        assert missing_folder.status_code == 422
+
         created = client.post(
             "/api/projects",
-            json={"name": "研究项目", "description": "本地研究", "instructions": "回答附带来源"},
+            json={
+                "name": "研究项目",
+                "description": "本地研究",
+                "instructions": "回答附带来源",
+                "folder_path": str(folder),
+            },
         )
         assert created.status_code == 201
         project = created.json()
         project_id = project["id"]
         assert project["conversation_count"] == 0
+        assert project["folder_path"] == str(folder.resolve())
+
+        reused = client.post("/api/projects", json={"folder_path": str(folder)})
+        assert reused.status_code == 201
+        assert reused.json()["id"] == project_id
+
+        listed_roots = client.get("/api/fs/roots")
+        assert listed_roots.status_code == 200
+        assert listed_roots.json()["roots"]
+        listed_dir = client.get("/api/fs/list", params={"path": str(tmp_path)})
+        assert listed_dir.status_code == 200
+        assert any(entry["name"] == "research-workspace" for entry in listed_dir.json()["entries"])
 
         conversation = client.post(
             "/api/conversations",
@@ -110,8 +135,15 @@ def test_projects_conversation_filter_export_and_delete_project():
         assert removed.status_code == 200
         assert client.get(f"/api/conversations/{conversation_id}").status_code == 404
 
-        missing = client.post("/api/projects", json={"name": "   "})
-        assert missing.status_code == 422
+        unnamed = client.post("/api/projects", json={"name": "   ", "folder_path": str(folder)})
+        assert unnamed.status_code == 201
+        assert unnamed.json()["name"] == "research-workspace"
+
+        no_project = client.post("/api/conversations", json={"title": "未选项目"})
+        assert no_project.status_code == 400
+
+        missing_dir = client.post("/api/projects", json={"folder_path": str(tmp_path / "does-not-exist")})
+        assert missing_dir.status_code == 400
 
 
 def test_preferences_and_memories_crud_with_error_cases():
@@ -158,3 +190,52 @@ def test_preferences_and_memories_crud_with_error_cases():
         assert client.delete(f"/api/memories/{memory_id}").status_code == 404
         assert client.post("/api/memories", json={"content": "   "}).status_code == 422
         assert client.post("/api/memories", json={"content": "x", "source_conversation_id": "missing"}).status_code == 404
+
+
+def test_archive_restore_and_chat_image_upload(tmp_path):
+    folder = tmp_path / "archive-workspace"
+    folder.mkdir()
+    png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x00\x03\x00\x01\x00\x05\xfe\xd4\xef\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    with make_client() as client:
+        project = client.post("/api/projects", json={"folder_path": str(folder)}).json()
+        conversation = client.post(
+            "/api/conversations",
+            json={"title": "待归档", "project_id": project["id"]},
+        ).json()
+        conversation_id = conversation["id"]
+
+        archived = client.patch(f"/api/conversations/{conversation_id}", json={"archived": True})
+        assert archived.status_code == 200
+        assert archived.json()["archived"] is True
+        active = client.get("/api/conversations", params={"project_id": project["id"]})
+        assert active.json() == []
+        archived_list = client.get("/api/conversations", params={"archived": True})
+        assert [row["id"] for row in archived_list.json()] == [conversation_id]
+
+        restored = client.patch(f"/api/conversations/{conversation_id}", json={"archived": False})
+        assert restored.status_code == 200
+        assert restored.json()["archived"] is False
+        assert [row["id"] for row in client.get("/api/conversations", params={"project_id": project["id"]}).json()] == [
+            conversation_id
+        ]
+
+        uploaded = client.post(
+            "/api/chat/attachments",
+            files={"file": ("dot.png", png, "image/png")},
+        )
+        assert uploaded.status_code == 200
+        payload = uploaded.json()
+        assert payload["kind"] == "image"
+        downloaded = client.get(payload["url"])
+        assert downloaded.status_code == 200
+        assert downloaded.content.startswith(b"\x89PNG")
+
+        rejected = client.post(
+            "/api/chat/attachments",
+            files={"file": ("note.txt", b"hello", "text/plain")},
+        )
+        assert rejected.status_code == 400

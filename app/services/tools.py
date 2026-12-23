@@ -19,7 +19,8 @@ import httpx
 from bs4 import BeautifulSoup
 
 from app.config import Settings
-from app.services.errors import AppServiceError
+from app.services.errors import AppServiceError, ValidationError
+from app.services.local_fs import list_workspace_entries, read_workspace_file, search_workspace_files
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -195,11 +196,13 @@ class ToolExecutor:
         rag_service=None,
         include_knowledge: bool = True,
         memory_saver=None,
+        workspace_root: str | None = None,
     ):
         self.settings = settings
         self.rag_service = rag_service
         self.include_knowledge = include_knowledge
         self.memory_saver = memory_saver
+        self.workspace_root = (workspace_root or "").strip() or None
 
     def schemas(self) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = [
@@ -300,6 +303,56 @@ class ToolExecutor:
                     },
                 }
             )
+        if self.workspace_root:
+            tools.extend(
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "list_workspace_files",
+                            "description": "列出当前项目（本地文件夹工作空间）中的文件和子目录。路径相对于项目根目录。",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "relative_path": {
+                                        "type": "string",
+                                        "description": "相对项目根目录的路径，默认 .",
+                                    }
+                                },
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "read_workspace_file",
+                            "description": "读取当前项目文件夹中的文本文件内容。只能访问该工作空间内部路径。",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "relative_path": {"type": "string", "description": "相对项目根目录的文件路径"}
+                                },
+                                "required": ["relative_path"],
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "search_workspace_files",
+                            "description": "按文件名在当前项目文件夹中搜索文件。",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"query": {"type": "string", "description": "文件名关键词"}},
+                                "required": ["query"],
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                ]
+            )
         if self.include_knowledge:
             tools.append(
                 {
@@ -366,11 +419,18 @@ class ToolExecutor:
                 result = await self.memory_saver(
                     str(args.get("content", "")), str(args.get("category") or "preference")
                 )
+            elif name == "list_workspace_files":
+                result = self._list_workspace_files(str(args.get("relative_path") or "."))
+            elif name == "read_workspace_file":
+                result = self._read_workspace_file(str(args.get("relative_path") or ""))
+            elif name == "search_workspace_files":
+                result = self._search_workspace_files(str(args.get("query") or ""))
             else:
                 return json.dumps({"ok": False, "error": f"未知工具：{name}"}, ensure_ascii=False)
             return str(result)[: self.settings.tool_result_max_chars]
-        except (ToolInputError, AppServiceError) as exc:
-            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        except (ToolInputError, AppServiceError, ValidationError) as exc:
+            message = getattr(exc, "message", None) or str(exc)
+            return json.dumps({"ok": False, "error": message}, ensure_ascii=False)
         except Exception as exc:  # tool boundary: let the model recover
             return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:400]}"}, ensure_ascii=False)
 
@@ -449,6 +509,25 @@ class ToolExecutor:
             raise
         except Exception as exc:
             raise ToolInputError(f"网页读取失败：{type(exc).__name__}: {str(exc)[:300]}") from exc
+
+    def _require_workspace(self) -> str:
+        if not self.workspace_root:
+            raise ToolInputError("当前对话没有绑定本地项目文件夹")
+        return self.workspace_root
+
+    def _list_workspace_files(self, relative_path: str) -> str:
+        payload = list_workspace_entries(self._require_workspace(), relative_path)
+        return json.dumps({"ok": True, **payload}, ensure_ascii=False)
+
+    def _read_workspace_file(self, relative_path: str) -> str:
+        if not relative_path.strip():
+            raise ToolInputError("relative_path 不能为空")
+        payload = read_workspace_file(self._require_workspace(), relative_path)
+        return json.dumps({"ok": True, **payload}, ensure_ascii=False)
+
+    def _search_workspace_files(self, query: str) -> str:
+        payload = search_workspace_files(self._require_workspace(), query)
+        return json.dumps({"ok": True, **payload}, ensure_ascii=False)
 
     async def search_local_knowledge(self, query: str, top_k: int = 5) -> str:
         if self.rag_service is None:

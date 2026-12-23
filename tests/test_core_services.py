@@ -459,3 +459,63 @@ def test_regenerate_and_edit_keep_conversation_history_consistent(isolated_setti
             ("assistant", "编辑后的回答"),
         ]
         assert rows[1].status == "completed"
+
+
+def test_chat_turn_sends_image_attachments_as_multimodal_content(isolated_settings, tmp_path):
+    from app.services.chat_attachments import ChatAttachmentStore
+
+    png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x00\x03\x00\x01\x00\x05\xfe\xd4\xef\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    store = ChatAttachmentStore(isolated_settings)
+    attachment = store.save_image(png, filename="dot.png", content_type="image/png")
+    workspace = tmp_path / "vision-workspace"
+    workspace.mkdir()
+    (workspace / "readme.txt").write_text("workspace file", encoding="utf-8")
+
+    with session_scope() as db:
+        project = Project(name="视觉项目", folder_path=str(workspace.resolve()))
+        db.add(project)
+        db.flush()
+        conversation = Conversation(
+            title="新对话",
+            model="fake-model",
+            project_id=project.id,
+            use_knowledge_base=False,
+            enable_tools=True,
+        )
+        db.add(conversation)
+        db.flush()
+        conversation_id = conversation.id
+
+    fake_ai = ScriptedAI([[_round_complete("图中是一个像素点")]])
+    service = ChatService(isolated_settings, fake_ai, rag=None)
+
+    async def run():
+        ctx = await service.prepare_new_message(
+            ChatRequest(
+                conversation_id=conversation_id,
+                message="这张图是什么？",
+                enable_tools=True,
+                attachment_ids=[attachment["id"]],
+            )
+        )
+        return [event async for event in service.stream_turn(ctx)]
+
+    events = asyncio.run(run())
+    assert events[-1]["message"]["content"] == "图中是一个像素点"
+    user_content = fake_ai.calls[0]["messages"][1]["content"]
+    assert isinstance(user_content, list)
+    assert user_content[0]["type"] == "text"
+    assert user_content[1]["type"] == "image_url"
+    assert user_content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    system_prompt = fake_ai.calls[0]["messages"][0]["content"]
+    assert str(workspace.resolve()) in system_prompt
+    tool_names = [item["function"]["name"] for item in fake_ai.calls[0]["tools"]]
+    assert "read_workspace_file" in tool_names
+
+    with session_scope() as db:
+        user = db.query(Message).filter_by(conversation_id=conversation_id, role="user").one()
+        assert user.attachments[0]["id"] == attachment["id"]

@@ -30,15 +30,27 @@ def _ensure_compat_columns(engine: Engine) -> None:
     """
 
     inspector = inspect(engine)
-    if "conversations" not in inspector.get_table_names():
-        return
-    columns = {column["name"] for column in inspector.get_columns("conversations")}
+    tables = set(inspector.get_table_names())
     with engine.begin() as conn:
-        if "project_id" not in columns:
-            conn.execute(text("ALTER TABLE conversations ADD COLUMN project_id VARCHAR(64)"))
-        conn.execute(
-            text("CREATE INDEX IF NOT EXISTS ix_conversations_project_id ON conversations (project_id)")
-        )
+        if "conversations" in tables:
+            columns = {column["name"] for column in inspector.get_columns("conversations")}
+            if "project_id" not in columns:
+                conn.execute(text("ALTER TABLE conversations ADD COLUMN project_id VARCHAR(64)"))
+            conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_conversations_project_id ON conversations (project_id)")
+            )
+        if "projects" in tables:
+            project_columns = {column["name"] for column in inspector.get_columns("projects")}
+            if "folder_path" not in project_columns:
+                conn.execute(text("ALTER TABLE projects ADD COLUMN folder_path VARCHAR(2048)"))
+            conn.execute(
+                text("CREATE UNIQUE INDEX IF NOT EXISTS uq_projects_folder_path ON projects (folder_path)")
+            )
+        if "messages" in tables:
+            message_columns = {column["name"] for column in inspector.get_columns("messages")}
+            if "attachments" not in message_columns:
+                conn.execute(text("ALTER TABLE messages ADD COLUMN attachments JSON"))
+            conn.execute(text("UPDATE messages SET attachments = '[]' WHERE attachments IS NULL"))
 
 
 def configure_database(url: str | None = None, *, echo: bool = False) -> Engine:

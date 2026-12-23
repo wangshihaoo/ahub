@@ -15,6 +15,7 @@ from app.config import Settings
 from app.database import session_scope
 from app.models import Conversation, Document, Memory, Message, Project, UserPreference, utcnow
 from app.schemas import ChatRequest, EditMessageRequest, MessageRead, RegenerateRequest
+from app.services.chat_attachments import ChatAttachmentStore
 from app.services.errors import AppServiceError, NotFoundError, UpstreamServiceError, ValidationError
 from app.services.openai_service import OpenAIService
 from app.services.rag import RagService
@@ -49,6 +50,7 @@ class TurnContext:
     knowledge_base_id: str
     project_id: str | None
     max_tokens: int | None
+    attachments: list[dict[str, Any]]
 
 
 def _merge_usage(total: dict[str, Any], usage: dict[str, Any] | None) -> None:
@@ -64,10 +66,46 @@ class ChatService:
         self.settings = settings
         self.ai = ai
         self.rag = rag
+        self.attachments = ChatAttachmentStore(settings)
+
+    def _require_project(self, db, project_id: str | None) -> Project:
+        if not project_id:
+            raise ValidationError("请先选择一个本地文件夹作为项目，再开始对话")
+        project = db.get(Project, project_id)
+        if project is None:
+            raise NotFoundError("项目不存在或已被删除")
+        if not (project.folder_path or "").strip():
+            raise ValidationError("当前项目尚未绑定本地文件夹，请重新选择文件夹")
+        return project
+
+    def _title_source(self, message: str, attachments: list[dict[str, Any]]) -> str:
+        if message.strip():
+            return message
+        if attachments:
+            return attachments[0].get("filename") or "图片对话"
+        return "新对话"
+
+    def _openai_user_content(self, text: str, attachments: list[dict[str, Any]] | None) -> Any:
+        images = [item for item in (attachments or []) if item.get("kind") == "image" or item.get("mime_type", "").startswith("image/")]
+        if not images:
+            return text
+        parts: list[dict[str, Any]] = []
+        prompt = text.strip() or "请查看并分析这些图片。"
+        parts.append({"type": "text", "text": prompt})
+        for item in images:
+            try:
+                data_url = self.attachments.to_data_url(str(item.get("id") or ""))
+            except AppServiceError:
+                continue
+            parts.append({"type": "image_url", "image_url": {"url": data_url}})
+        if len(parts) == 1:
+            return prompt
+        return parts
 
     async def prepare_new_message(self, request: ChatRequest) -> TurnContext:
         now = utcnow()
         with session_scope() as db:
+            attachments = self.attachments.resolve_many(request.attachment_ids)
             if request.conversation_id:
                 conversation = db.get(Conversation, request.conversation_id)
                 if conversation is None:
@@ -88,11 +126,12 @@ class ChatService:
                 if request.model:
                     conversation.model = request.model
                 if existing_count == 0 or conversation.title in {"", "新对话"}:
-                    conversation.title = make_title(request.message)
+                    conversation.title = make_title(self._title_source(request.message, attachments))
                 conversation.updated_at = now
             else:
+                project = self._require_project(db, request.project_id)
                 conversation = Conversation(
-                    title=make_title(request.message),
+                    title=make_title(self._title_source(request.message, attachments)),
                     model=request.model,
                     system_prompt=request.system_prompt,
                     temperature=request.temperature,
@@ -103,6 +142,7 @@ class ChatService:
                     ),
                     enable_tools=request.enable_tools,
                     knowledge_base_id=request.knowledge_base_id or "default",
+                    project_id=project.id,
                     created_at=now,
                     updated_at=now,
                 )
@@ -113,6 +153,7 @@ class ChatService:
                 role="user",
                 content=request.message,
                 status="completed",
+                attachments=attachments,
                 created_at=now,
                 updated_at=now,
             )
@@ -146,6 +187,7 @@ class ChatService:
                 knowledge_base_id=conversation.knowledge_base_id or "default",
                 project_id=conversation.project_id,
                 max_tokens=request.max_tokens,
+                attachments=attachments,
             )
 
     async def prepare_regenerate(self, conversation_id: str, request: RegenerateRequest) -> TurnContext:
@@ -212,6 +254,7 @@ class ChatService:
                 knowledge_base_id=conversation.knowledge_base_id or "default",
                 project_id=conversation.project_id,
                 max_tokens=request.max_tokens,
+                attachments=list(user_message.attachments or []),
             )
 
     async def prepare_edit_message(
@@ -241,7 +284,7 @@ class ChatService:
                 .limit(1)
             )
             if first_message_id == message.id:
-                conversation.title = make_title(request.content)
+                conversation.title = make_title(self._title_source(request.content, list(message.attachments or [])))
             if request.model is not None:
                 conversation.model = request.model or conversation.model
             if request.temperature is not None:
@@ -284,6 +327,7 @@ class ChatService:
                 knowledge_base_id=conversation.knowledge_base_id or "default",
                 project_id=conversation.project_id,
                 max_tokens=request.max_tokens,
+                attachments=list(message.attachments or []),
             )
 
     def _workspace_context(self, ctx: TurnContext) -> list[str]:
@@ -329,6 +373,12 @@ class ChatService:
                     project = db.get(Project, ctx.project_id)
                     if project is not None:
                         project_lines = [f"当前项目：{project.name}"]
+                        if (project.folder_path or "").strip():
+                            project_lines.append(
+                                f"项目工作空间（本地文件夹）：{project.folder_path.strip()}。"
+                                "需要查看项目文件时，使用 list_workspace_files / read_workspace_file / search_workspace_files 工具，"
+                                "不要臆造该文件夹中不存在的内容。"
+                            )
                         if project.description.strip():
                             project_lines.append(f"项目说明：{project.description.strip()}")
                         if project.instructions.strip():
@@ -442,16 +492,28 @@ class ChatService:
                     ).all()
                 )
             history_rows.reverse()
-            model_messages: list[dict[str, Any]] = [
-                {"role": row.role, "content": row.content}
-                for row in history_rows
-                if row.content
-            ]
+            model_messages: list[dict[str, Any]] = []
+            for row in history_rows:
+                attachments = list(row.attachments or []) if row.role == "user" else []
+                if not row.content and not attachments:
+                    continue
+                content = (
+                    self._openai_user_content(row.content or "", attachments)
+                    if row.role == "user"
+                    else row.content
+                )
+                model_messages.append({"role": row.role, "content": content})
             if not model_messages or model_messages[-1].get("role") != "user":
-                model_messages.append({"role": "user", "content": ctx.message_content})
+                model_messages.append(
+                    {
+                        "role": "user",
+                        "content": self._openai_user_content(ctx.message_content, ctx.attachments),
+                    }
+                )
 
             knowledge_context = ""
-            if ctx.use_knowledge_base and self.rag is not None:
+            rag_query = ctx.message_content.strip() or ("请分析用户上传的图片" if ctx.attachments else "")
+            if ctx.use_knowledge_base and self.rag is not None and rag_query:
                 try:
                     with session_scope() as db:
                         completed_docs = int(
@@ -465,7 +527,7 @@ class ChatService:
                         )
                     if completed_docs > 0:
                         hits, reranked = await self.rag.retrieve(
-                            ctx.message_content,
+                            rag_query,
                             top_k=self.settings.rag_top_k,
                             knowledge_base_id=ctx.knowledge_base_id,
                             use_rerank=True,
@@ -495,10 +557,12 @@ class ChatService:
                     "你可以使用以下本地知识库检索上下文。请结合问题判断相关性，引用时标注资料编号：\n\n"
                     + knowledge_context
                 )
+            if ctx.attachments:
+                system_parts.append("用户消息中包含图片。请结合图片内容回答；如果当前模型无法理解图片，请明确说明。")
             if ctx.enable_tools:
                 system_parts.append(
-                    "你已启用本地智能体工具。需要精确计算、当前时间、单位换算、公开网页搜索/阅读、按需检索本地知识库或记住用户长期偏好时，"
-                    "优先调用工具；不要臆造工具没有返回的内容。回答中可以简要说明使用了哪些工具。"
+                    "你已启用本地智能体工具。需要精确计算、当前时间、单位换算、公开网页搜索/阅读、按需检索本地知识库、"
+                    "查看当前项目文件夹或记住用户长期偏好时，优先调用工具；不要臆造工具没有返回的内容。回答中可以简要说明使用了哪些工具。"
                 )
             if citations:
                 system_parts.append("回答末尾不要罗列完整资料原文，引用所需信息即可。")
@@ -506,11 +570,21 @@ class ChatService:
                 {"role": "system", "content": "\n\n".join(system_parts)}
             ] + model_messages
 
+            workspace_root = None
+            if ctx.project_id:
+                try:
+                    with session_scope() as db:
+                        project = db.get(Project, ctx.project_id)
+                        if project is not None and (project.folder_path or "").strip():
+                            workspace_root = project.folder_path.strip()
+                except Exception as exc:
+                    logger.warning("Could not resolve project workspace: %s", exc)
             executor = ToolExecutor(
                 self.settings,
                 rag_service=self.rag,
                 include_knowledge=ctx.use_knowledge_base,
                 memory_saver=self._save_memory,
+                workspace_root=workspace_root,
             )
             tool_schemas = executor.schemas() if ctx.enable_tools else []
             max_rounds = max(1, self.settings.max_tool_rounds)
