@@ -65,6 +65,9 @@ fi
 bash "$SCRIPT_DIR/stop.sh"
 
 mkdir -p "$RUNTIME_DIR"
+RESTART_STAMP="$(date -Is)"
+printf '\n===== %s restart AHub =====\n' "$RESTART_STAMP" >> "$API_LOG"
+printf '\n===== %s restart AHub =====\n' "$RESTART_STAMP" >> "$WORKER_LOG"
 
 echo "启动 FastAPI：http://${API_HOST}:${API_PORT}"
 nohup "$UVICORN_BIN" app.main:app --host "$API_HOST" --port "$API_PORT" \
@@ -90,21 +93,26 @@ case "$PROBE_HOST" in
   0.0.0.0) PROBE_HOST="127.0.0.1" ;;
   ::) PROBE_HOST="::1" ;;
 esac
+HOST_FOR_URL="$PROBE_HOST"
 if [[ "$PROBE_HOST" == *:* ]]; then
-  HEALTH_URL="http://[${PROBE_HOST}]:${API_PORT}/api/health"
-else
-  HEALTH_URL="http://${PROBE_HOST}:${API_PORT}/api/health"
+  HOST_FOR_URL="[${PROBE_HOST}]"
 fi
+BASE_URL="http://${HOST_FOR_URL}:${API_PORT}"
+# 就绪探测只检查轻量的 /api/config：Milvus/Neo4j 等基础设施短暂不可用时应返回
+# degraded 而不是让应用启动被 restart.sh 误判为失败；/api/health 仍可在页面上查看。
+READY_URL="${BASE_URL}/api/config"
+HEALTH_URL="${BASE_URL}/api/health"
 
 API_READY=0
-for _ in $(seq 1 40); do
+# 首次启动会初始化 MinIO/Milvus/Neo4j 客户端，基础设施较慢时可能超过 20 秒，这里最多等待 60 秒。
+for _ in $(seq 1 120); do
   if ! kill -0 "$API_PID" 2>/dev/null; then
     echo "FastAPI 进程已提前退出，最近日志：" >&2
     tail -n 30 "$API_LOG" >&2 || true
     cleanup_on_failure
     exit 1
   fi
-  if curl -fsS --max-time 2 "$HEALTH_URL" >/dev/null 2>&1; then
+  if curl -fsS --max-time 2 "$READY_URL" >/dev/null 2>&1; then
     API_READY=1
     break
   fi
@@ -112,7 +120,7 @@ for _ in $(seq 1 40); do
 done
 
 if ((API_READY == 0)); then
-  echo "FastAPI 在 20 秒内未就绪，最近日志：" >&2
+  echo "FastAPI 在 60 秒内未就绪，最近日志：" >&2
   tail -n 30 "$API_LOG" >&2 || true
   cleanup_on_failure
   exit 1
@@ -128,8 +136,11 @@ if ! kill -0 "$WORKER_PID" 2>/dev/null; then
 fi
 
 echo "AHub 重启完成。"
-echo "  FastAPI PID : $API_PID  -> $HEALTH_URL"
+echo "  FastAPI PID : $API_PID  -> ${BASE_URL}/"
 echo "  Celery  PID : $WORKER_PID  (queue=$CELERY_QUEUE)"
 echo "  API 日志    : $API_LOG"
 echo "  Worker 日志 : $WORKER_LOG"
+if ! curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
+  echo "  提示：/api/health 深度检查暂未通过（应用已启动，可稍后在页面右下角查看具体服务状态）。"
+fi
 exit 0
