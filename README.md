@@ -196,6 +196,7 @@ uv run celery -A app.tasks.celery_app:celery_app worker \
 - 管理范围仅为本项目的 **FastAPI (uvicorn)** 与 **Celery worker**；不会停止 PostgreSQL、Redis、Milvus、Neo4j、MinIO，避免影响共享基础设施或其他项目。
 - `restart.sh` 使用 `.venv/bin/uvicorn`、`.venv/bin/celery`，从 `.env` 读取 `APP_HOST`、`APP_PORT`、`CELERY_QUEUE` 与 `LOG_LEVEL`。
 - 就绪探针只请求轻量的 `/api/config`，不依赖 `/api/health` 的深度外部服务检查；Milvus/Neo4j 等基础设施短暂不可用时应用仍能完成重启，页面会显示 degraded 状态及具体故障组件。重启结束后会额外尝试一次最长 5 秒的 `/api/health` 检查并给出提示，但不会因基础设施降级而误杀已经就绪的 API 进程。
+- `restart.sh` 启动前默认清理从交互式 shell 继承的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（含小写）。WSL 中若 shell 导出了不可达的本地代理（如 `http://127.0.0.1:15732`），不仅脚本自己的就绪探测会卡住，uvicorn 继承该代理后访问 DeepSeek / DashScope 也会超时。确需经有效代理访问外网时可显式保留：`AHUB_KEEP_PROXY=1 ./my_script/restart.sh`；本地探针始终使用 `curl --noproxy '*'`。
 - PID 文件与追加日志写入项目 `logs/`（已被 `.gitignore` 忽略）：`ahub-api.pid`、`ahub-celery.pid`、`ahub-api.log`、`ahub-celery.log`。
 - `stop.sh` 先发送 SIGTERM 并等待最多 10 秒；超时才发送 SIGKILL。停止前会校验 `/proc/<pid>/cwd` 与命令行，避免误杀 PID 复用后的其他进程，并兼容此前 `/tmp/ahub-*.pid` 启动方式的进程。
 - 在 Windows 终端中调用示例：`wsl.exe -d Ubuntu-22.04 -- bash /home/wsh/MY_PROJECT/Agent_ui/my_script/restart.sh`。

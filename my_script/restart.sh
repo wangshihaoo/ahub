@@ -3,6 +3,15 @@
 # 端口/队列从项目根目录 .env 读取（APP_HOST / APP_PORT / CELERY_QUEUE）。
 set -euo pipefail
 
+# 交互式 shell 可能导出了在 WSL 内不可达的本地代理（例如 http://127.0.0.1:15732）。
+# 默认清理代理变量，避免 uvicorn/celery 继承死代理后无法访问 DeepSeek/DashScope 等外网 API。
+# 如确实需要经系统代理访问外网，可用 AHUB_KEEP_PROXY=1 ./my_script/restart.sh 显式保留。
+if [[ "${AHUB_KEEP_PROXY:-0}" != "1" ]]; then
+  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+fi
+export NO_PROXY="127.0.0.1,localhost,::1${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="$NO_PROXY"
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 RUNTIME_DIR="$PROJECT_DIR/logs"
@@ -112,7 +121,7 @@ for _ in $(seq 1 120); do
     cleanup_on_failure
     exit 1
   fi
-  if curl -fsS --max-time 2 "$READY_URL" >/dev/null 2>&1; then
+  if curl --noproxy '*' -fsS --max-time 2 "$READY_URL" >/dev/null 2>&1; then
     API_READY=1
     break
   fi
@@ -140,7 +149,7 @@ echo "  FastAPI PID : $API_PID  -> ${BASE_URL}/"
 echo "  Celery  PID : $WORKER_PID  (queue=$CELERY_QUEUE)"
 echo "  API 日志    : $API_LOG"
 echo "  Worker 日志 : $WORKER_LOG"
-if ! curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
+if ! curl --noproxy '*' -fsS --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
   echo "  提示：/api/health 深度检查暂未通过（应用已启动，可稍后在页面右下角查看具体服务状态）。"
 fi
 exit 0
