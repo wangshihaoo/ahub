@@ -181,6 +181,24 @@ uv run celery -A app.tasks.celery_app:celery_app worker \
 
 首次启动 FastAPI 会自动建表：`knowledge_bases`、`conversations`、`messages`、`documents`、`document_chunks`、`projects`、`memories`、`user_preferences`，并创建默认知识库 `default`。启动时会对旧库补 `conversations.project_id` 列与索引，不删除已有数据。
 
+### 6.1 应用停止与重启脚本
+
+项目提供两个可执行脚本（位于 `my_script/`），由 WSL/Linux 下的 Bash 运行：
+
+```bash
+# 停止 FastAPI 与 Celery worker（幂等；重复执行不会报错）
+./my_script/stop.sh
+
+# 重启 FastAPI 与 Celery worker（先调用 stop.sh，再后台启动并等待 /api/health 就绪）
+./my_script/restart.sh
+```
+
+- 管理范围仅为本项目的 **FastAPI (uvicorn)** 与 **Celery worker**；不会停止 PostgreSQL、Redis、Milvus、Neo4j、MinIO，避免影响共享基础设施或其他项目。
+- `restart.sh` 使用 `.venv/bin/uvicorn`、`.venv/bin/celery`，从 `.env` 读取 `APP_HOST`、`APP_PORT`、`CELERY_QUEUE` 与 `LOG_LEVEL`。
+- PID 文件与追加日志写入项目 `logs/`（已被 `.gitignore` 忽略）：`ahub-api.pid`、`ahub-celery.pid`、`ahub-api.log`、`ahub-celery.log`。
+- `stop.sh` 先发送 SIGTERM 并等待最多 10 秒；超时才发送 SIGKILL。停止前会校验 `/proc/<pid>/cwd` 与命令行，避免误杀 PID 复用后的其他进程，并兼容此前 `/tmp/ahub-*.pid` 启动方式的进程。
+- 在 Windows 终端中调用示例：`wsl.exe -d Ubuntu-22.04 -- bash /home/wsh/MY_PROJECT/Agent_ui/my_script/restart.sh`。
+
 ## 7. 主要接口
 
 | 方法 | 路径 | 说明 |
